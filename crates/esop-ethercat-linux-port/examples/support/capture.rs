@@ -169,11 +169,11 @@ impl RoundTripObserver {
                 } else {
                     *slot = Some(now_ns);
                 }
-            } else if let Some(sent) = slot.take() {
-                if let Some(elapsed) = now_ns.checked_sub(sent) {
-                    self.max_ns = self.max_ns.max(elapsed);
-                    self.samples = self.samples.saturating_add(1);
-                }
+            } else if let Some(sent) = slot.take()
+                && let Some(elapsed) = now_ns.checked_sub(sent)
+            {
+                self.max_ns = self.max_ns.max(elapsed);
+                self.samples = self.samples.saturating_add(1);
             }
         }
     }

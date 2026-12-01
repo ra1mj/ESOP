@@ -1,0 +1,18 @@
+{
+  "abi_version": 7,
+  "command_page_bytes": 104,
+  "config_sha256": "0a3d769b9a233d8a8996fa2d8df64a73a0d676a2fabcb94ddd586f36cf4b1ce9",
+  "dimensions": {
+    "axes": 1,
+    "domains": 1,
+    "event_capacity": 64,
+    "io_channels": 0
+  },
+  "event_record_bytes": 32,
+  "event_ring_bytes": 2064,
+  "header_bytes": 48,
+  "layout_hash": "0x09a8ab13ca90c1ee",
+  "region_bytes": 3360,
+  "schema_version": "esop.procbuf-layout.v1",
+  "state_page_bytes": 504
+}

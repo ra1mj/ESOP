@@ -10,7 +10,9 @@ use esop_ethercat_core::{
     ScheduledServiceTxFailure, ScheduledSlaveCopyError, SlaveCopyPlan, SlaveCopyPlanSet,
     SlaveCopyProcessImage, SlaveCopyStatus,
 };
-use esop_ethercat_linux_port::SimulatedPort;
+#[path = "support/sim.rs"]
+mod sim;
+
 use esop_lifecycle_guard::cia402::{
     ControlledStopLimits, ControlledStopPhase, ControlledStopPlanner, step_axis_bank,
 };
@@ -41,6 +43,7 @@ use esop_profile_cia402::{
     Cia402PdoMap, Cia402Target, CyclicLimits, CyclicSetpoint, CyclicSetpointError,
     CyclicSetpointGuard, DriveRequest, OperatingMode,
 };
+use sim::SimulatedPort;
 
 mod generated_product {
     include!(concat!(

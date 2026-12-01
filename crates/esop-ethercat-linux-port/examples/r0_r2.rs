@@ -7,8 +7,6 @@ mod capture;
 mod evidence;
 #[path = "support/scenario.rs"]
 mod scenario;
-#[path = "support/virtual_i2c.rs"]
-mod virtual_i2c;
 #[global_allocator]
 static ALLOCATOR: activation::CountingAllocator = activation::CountingAllocator;
 use capture::{CaptureBinding, CaptureTrace, RecordingPort, ReplayPort};
@@ -63,7 +61,7 @@ impl<const SLAVES: usize> SimModel for RecordingPort<VirtualBus<SLAVES>> {
     }
 }
 enum Backend {
-    Sim(Box<dyn SimModel>),
+    Sim(Box<dyn SimModel>, Option<Fault>),
     Replay(Box<ReplayPort>, bool),
     #[cfg(target_os = "linux")]
     Raw(Box<RecordingPort<esop_ethercat_linux_port::LinuxRawPort>>),
@@ -72,7 +70,7 @@ impl EthercatPort for Backend {
     type Error = BackendError;
     fn link_state(&self) -> LinkState {
         match self {
-            Self::Sim(p) => p.link_state(),
+            Self::Sim(p, _) => p.link_state(),
             Self::Replay(_, up) => {
                 if *up {
                     LinkState::Up
@@ -86,7 +84,7 @@ impl EthercatPort for Backend {
     }
     fn now_ns(&self) -> u64 {
         match self {
-            Self::Sim(p) => p.now_ns(),
+            Self::Sim(p, _) => p.now_ns(),
             Self::Replay(p, _) => p.now_ns(),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => p.now_ns(),
@@ -94,7 +92,15 @@ impl EthercatPort for Backend {
     }
     fn tx_submit(&mut self, frame: &[u8]) -> Result<(), BackendError> {
         match self {
-            Self::Sim(p) => p.tx_submit(frame).map_err(BackendError::Sim),
+            Self::Sim(p, pending_process_fault) => {
+                if frame.len() > 16
+                    && matches!(frame[16], 10..=12)
+                    && let Some(fault) = pending_process_fault.take()
+                {
+                    p.inject_model(fault).map_err(BackendError::Sim)?;
+                }
+                p.tx_submit(frame).map_err(BackendError::Sim)
+            }
             Self::Replay(p, up) => {
                 if *up {
                     p.tx_submit(frame).map_err(BackendError::Replay)
@@ -111,7 +117,7 @@ impl EthercatPort for Backend {
         destination: &mut [u8; MAX_ETHERNET_FRAME_LEN],
     ) -> Result<RxPoll, BackendError> {
         match self {
-            Self::Sim(p) => p.rx_poll(destination).map_err(BackendError::Sim),
+            Self::Sim(p, _) => p.rx_poll(destination).map_err(BackendError::Sim),
             Self::Replay(p, up) => {
                 if *up {
                     p.rx_poll(destination).map_err(BackendError::Replay)
@@ -127,7 +133,7 @@ impl EthercatPort for Backend {
 impl ScenarioPort for Backend {
     fn advance_to(&mut self, now: u64) -> Result<(), String> {
         match self {
-            Self::Sim(p) => p.advance_model(now).map_err(|e| format!("{e:?}")),
+            Self::Sim(p, _) => p.advance_model(now).map_err(|e| format!("{e:?}")),
             Self::Replay(p, _) => p.advance_to(now).map_err(|e| format!("{e:?}")),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => {
@@ -135,13 +141,37 @@ impl ScenarioPort for Backend {
                 if current < now {
                     std::thread::sleep(std::time::Duration::from_nanos(now - current));
                 }
+                p.port.refresh_link_state().map_err(|e| format!("{e}"))?;
+                Ok(())
+            }
+        }
+    }
+    fn advance_port_by(&mut self, dt_ns: u64) -> Result<(), BackendError> {
+        let target = self.now_ns().saturating_add(dt_ns);
+        match self {
+            Self::Sim(p, _) => p.advance_model(target).map_err(BackendError::Sim),
+            Self::Replay(p, _) => p.advance_to(target).map_err(BackendError::Replay),
+            #[cfg(target_os = "linux")]
+            Self::Raw(p) => {
+                let current = p.now_ns();
+                if current < target {
+                    std::thread::sleep(std::time::Duration::from_nanos(target - current));
+                }
+                p.port.refresh_link_state().map_err(BackendError::Raw)?;
                 Ok(())
             }
         }
     }
     fn fault(&mut self, fault: Fault) -> Result<(), String> {
         match self {
-            Self::Sim(p) => p.inject_model(fault).map_err(|e| format!("{e:?}")),
+            Self::Sim(p, pending_process_fault) => {
+                if matches!(fault, Fault::WorkingCounterNextResponse { .. }) {
+                    *pending_process_fault = Some(fault);
+                    Ok(())
+                } else {
+                    p.inject_model(fault).map_err(|e| format!("{e:?}"))
+                }
+            }
             Self::Replay(_, up) => {
                 if let Fault::Link(value) = fault {
                     *up = value;
@@ -154,7 +184,7 @@ impl ScenarioPort for Backend {
     }
     fn emergency(&mut self) -> Result<(), String> {
         match self {
-            Self::Sim(p) => p.emergency_model().map_err(|e| format!("{e:?}")),
+            Self::Sim(p, _) => p.emergency_model().map_err(|e| format!("{e:?}")),
             Self::Replay(_, _) => Ok(()),
             #[cfg(target_os = "linux")]
             Self::Raw(_) => Err("raw emergency injection unavailable".into()),
@@ -162,7 +192,7 @@ impl ScenarioPort for Backend {
     }
     fn begin_cycle(&mut self) {
         match self {
-            Self::Sim(p) => p.reset_observer(),
+            Self::Sim(p, _) => p.reset_observer(),
             Self::Replay(p, _) => p.reset_round_trip(),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => p.trace.reset_round_trip(),
@@ -170,7 +200,7 @@ impl ScenarioPort for Backend {
     }
     fn observed_round_trip_ns(&self) -> Option<u64> {
         match self {
-            Self::Sim(p) => p.trace().observed_round_trip_ns(),
+            Self::Sim(p, _) => p.trace().observed_round_trip_ns(),
             Self::Replay(p, _) => p.observed_round_trip_ns(),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => p.trace.observed_round_trip_ns(),
@@ -274,19 +304,22 @@ fn execute() -> Result<(), String> {
             )
             .map_err(|e| format!("{e:?}"))?;
             match scenario.as_str() {
-                "Q1" | "q1" => Backend::Sim(Box::new(RecordingPort {
-                    port: VirtualBus::<32>::new(core::array::from_fn(|i| {
-                        if i == 0 {
-                            fixtures::load_drive_with_io(1, 0x41)
-                        } else {
-                            fixtures::load_drive(i as u32 + 1, 0x41 + i as u16)
-                        }
-                    }))
-                    .map_err(|e| format!("{e:?}"))?,
-                    trace,
-                })),
-                "Q2" | "q2" | "Q4" | "q4" | "Q4-baseline" | "q4-baseline" => {
-                    Backend::Sim(Box::new(RecordingPort {
+                "Q1" | "q1" => Backend::Sim(
+                    Box::new(RecordingPort {
+                        port: VirtualBus::<32>::new(core::array::from_fn(|i| {
+                            if i == 0 {
+                                fixtures::load_drive_with_io(1, 0x41)
+                            } else {
+                                fixtures::load_drive(i as u32 + 1, 0x41 + i as u16)
+                            }
+                        }))
+                        .map_err(|e| format!("{e:?}"))?,
+                        trace,
+                    }),
+                    None,
+                ),
+                "Q2" | "q2" | "Q4" | "q4" | "Q4-baseline" | "q4-baseline" => Backend::Sim(
+                    Box::new(RecordingPort {
                         port: VirtualBus::<17>::new(core::array::from_fn(|i| {
                             if i < 16 {
                                 fixtures::load_drive(i as u32 + 1, 0x41 + i as u16)
@@ -299,13 +332,17 @@ fn execute() -> Result<(), String> {
                         }))
                         .map_err(|e| format!("{e:?}"))?,
                         trace,
-                    }))
-                }
-                _ => Backend::Sim(Box::new(RecordingPort {
-                    port: VirtualBus::new(fixtures::extended_dual_axis_io())
-                        .map_err(|e| format!("{e:?}"))?,
-                    trace,
-                })),
+                    }),
+                    None,
+                ),
+                _ => Backend::Sim(
+                    Box::new(RecordingPort {
+                        port: VirtualBus::new(fixtures::extended_dual_axis_io())
+                            .map_err(|e| format!("{e:?}"))?,
+                        trace,
+                    }),
+                    None,
+                ),
             }
         }
         "replay" => Backend::Replay(
@@ -394,7 +431,7 @@ fn execute() -> Result<(), String> {
     result.software_scenario_passed &= allocations.total() == 0;
     std::fs::create_dir_all(&output).map_err(|e| e.to_string())?;
     match &port {
-        Backend::Sim(p) => {
+        Backend::Sim(p, _) => {
             p.trace()
                 .write(&output.join("trace.pcap"), &output.join("trace.json"))
                 .map_err(|e| format!("{e:?}"))?;
@@ -408,7 +445,7 @@ fn execute() -> Result<(), String> {
         }
     }
     match &port {
-        Backend::Sim(p) => {
+        Backend::Sim(p, _) => {
             collector.adopt_wire_summary(p.trace().digest_bytes(), p.trace().total_records());
             collector.record_capture_loss(p.trace().lost_records());
             let _ = p.trace().digest();
@@ -442,7 +479,7 @@ fn execute() -> Result<(), String> {
     std::fs::write(output.join("config.json"), config).map_err(|e| e.to_string())?;
     std::fs::write(output.join("topology.json"), &topology_bytes).map_err(|e| e.to_string())?;
     let capture_policy = match &port {
-        Backend::Sim(p) => {
+        Backend::Sim(p, _) => {
             serde_json::json!({"policy":if p.trace().lost_records()==0 {"complete"}else{"bounded_prefix"},"recorded_frames":p.trace().frames().len(),"total_frames":p.trace().total_records(),"lost_records":p.trace().lost_records()})
         }
         Backend::Replay(p, _) => {

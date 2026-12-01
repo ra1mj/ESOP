@@ -1,0 +1,475 @@
+{
+  "axes": [
+    {
+      "index": 0,
+      "mode": "csp",
+      "mode_raw": 8,
+      "name": "joint_0",
+      "policy": {
+        "max_position_radians": 3.141592653589793,
+        "max_position_step_radians": 0.02,
+        "max_torque_newton_metres": 100.0,
+        "max_velocity_radians_per_second": 10.0,
+        "min_position_radians": -3.141592653589793,
+        "position_offset": 0,
+        "position_units_per_radian": 100000.0,
+        "torque_units_per_newton_metre": 100.0,
+        "velocity_units_per_radian_per_second": 1000.0
+      },
+      "slave": "drive_0",
+      "slave_position": 0
+    }
+  ],
+  "capacities": {
+    "max_datagrams_per_domain": 2,
+    "max_frames_per_domain": 2,
+    "max_pdo_entries_per_domain": 32,
+    "max_process_image_bytes": 64,
+    "max_schedule_slots": 4,
+    "max_sdo_object_bytes": 1024,
+    "runtime_sdo_requests": 8
+  },
+  "config_sha256": "0a3d769b9a233d8a8996fa2d8df64a73a0d676a2fabcb94ddd586f36cf4b1ce9",
+  "cycle": {
+    "base_period_ns": 1000000,
+    "deadline_ns": 800000
+  },
+  "cycle_metrics": {
+    "copy_bytes_per_cycle": 0,
+    "expected_wkc": 2,
+    "frame_count": 1,
+    "pdo_bytes_per_cycle": 29,
+    "wire_bytes_per_cycle": 93
+  },
+  "datagrams": [
+    {
+      "command": "lwr",
+      "command_code": 11,
+      "domain_id": 0,
+      "domain_offset": 0,
+      "expected_wkc": 1,
+      "index": 0,
+      "input": false,
+      "logical_address": "0x00001000",
+      "payload_len": 13,
+      "process_image_offset": 0
+    },
+    {
+      "command": "lrd",
+      "command_code": 10,
+      "domain_id": 0,
+      "domain_offset": 13,
+      "expected_wkc": 1,
+      "index": 1,
+      "input": true,
+      "logical_address": "0x0000100d",
+      "payload_len": 16,
+      "process_image_offset": 13
+    }
+  ],
+  "domains": [
+    {
+      "datagram_count": 2,
+      "expected_wkc": 2,
+      "frames": [
+        {
+          "datagram_indices": [
+            0,
+            1
+          ],
+          "index": 0,
+          "wire_bytes": 93
+        }
+      ],
+      "id": 0,
+      "input_bytes": 16,
+      "input_expected_wkc": 1,
+      "logical_address": "0x00001000",
+      "name": "motion",
+      "output_bytes": 13,
+      "pdo_count": 11,
+      "period_ticks": 1,
+      "phase_ticks": 0,
+      "process_image_bytes": 29,
+      "process_image_offset": 0
+    }
+  ],
+  "pdo_entries": [
+    {
+      "assignment_index": "0x1600",
+      "bit_length": 16,
+      "bit_offset": 0,
+      "direction": "rx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Controlword",
+      "object_index": "0x6040",
+      "signed": false,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 2
+    },
+    {
+      "assignment_index": "0x1600",
+      "bit_length": 8,
+      "bit_offset": 16,
+      "direction": "rx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Mode of operation",
+      "object_index": "0x6060",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 2
+    },
+    {
+      "assignment_index": "0x1600",
+      "bit_length": 32,
+      "bit_offset": 24,
+      "direction": "rx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Target position",
+      "object_index": "0x607a",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 2
+    },
+    {
+      "assignment_index": "0x1600",
+      "bit_length": 32,
+      "bit_offset": 56,
+      "direction": "rx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Target velocity",
+      "object_index": "0x60ff",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 2
+    },
+    {
+      "assignment_index": "0x1600",
+      "bit_length": 16,
+      "bit_offset": 88,
+      "direction": "rx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Target torque",
+      "object_index": "0x6071",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 2
+    },
+    {
+      "assignment_index": "0x1a00",
+      "bit_length": 16,
+      "bit_offset": 104,
+      "direction": "tx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Statusword",
+      "object_index": "0x6041",
+      "signed": false,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 3
+    },
+    {
+      "assignment_index": "0x1a00",
+      "bit_length": 8,
+      "bit_offset": 120,
+      "direction": "tx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Mode display",
+      "object_index": "0x6061",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 3
+    },
+    {
+      "assignment_index": "0x1a00",
+      "bit_length": 16,
+      "bit_offset": 128,
+      "direction": "tx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Error code",
+      "object_index": "0x603f",
+      "signed": false,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 3
+    },
+    {
+      "assignment_index": "0x1a00",
+      "bit_length": 32,
+      "bit_offset": 144,
+      "direction": "tx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Actual position",
+      "object_index": "0x6064",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 3
+    },
+    {
+      "assignment_index": "0x1a00",
+      "bit_length": 32,
+      "bit_offset": 176,
+      "direction": "tx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Actual velocity",
+      "object_index": "0x606c",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 3
+    },
+    {
+      "assignment_index": "0x1a00",
+      "bit_length": 16,
+      "bit_offset": 208,
+      "direction": "tx",
+      "domain_id": 0,
+      "fixed": false,
+      "name": "Actual torque",
+      "object_index": "0x6077",
+      "signed": true,
+      "slave_position": 0,
+      "subindex": 0,
+      "sync_manager": 3
+    }
+  ],
+  "product": {
+    "name": "ESOP single-axis simulator",
+    "policy_version": 1,
+    "robot_id": "0x000000000000e501"
+  },
+  "schedule": {
+    "base_tick_ns": 1000000,
+    "due_masks": [
+      "0x0000000000000001"
+    ],
+    "hyperperiod_ticks": 1
+  },
+  "schema_version": "esop.product-config.v2",
+  "slave_copies": [],
+  "slaves": [
+    {
+      "coe_complete_access_enabled": true,
+      "coe_complete_access_supported": true,
+      "coe_sdo_information_enabled": true,
+      "coe_sdo_information_supported": true,
+      "dc": {
+        "op_mode": "DcSync",
+        "reference_clock": true,
+        "required": true
+      },
+      "dc_sync_timing": {
+        "assign_activate": 768,
+        "cycle_time0_ns": 1000000,
+        "cycle_time1_ns": 0,
+        "shift_time0_ns": 0
+      },
+      "domain_id": 0,
+      "esi_device_name": "ESOP simulated CiA 402 drive",
+      "esi_label": "esop-sim-drive-v1",
+      "esi_semantic_sha256": "eb7e3eeaa242d32b649b3ce6c00f6f42f8ec95053e8ce6eb6c6dd87156d2737a",
+      "esi_type_name": "ESOP-SIM-402",
+      "kind": "cia402_drive",
+      "mailbox": {
+        "receive_address": 4352,
+        "receive_capacity": 64,
+        "receive_control_byte": 34,
+        "receive_sync_manager": 1,
+        "send_address": 4096,
+        "send_capacity": 64,
+        "send_control_byte": 38,
+        "send_sync_manager": 0,
+        "status_bit": {
+          "active_high": true,
+          "address": "0x080d",
+          "mask": 8
+        }
+      },
+      "mailbox_capability": "coe",
+      "mapped_mailbox_status": {
+        "domain_bit_offset": 224,
+        "domain_id": 0,
+        "enable": true,
+        "fmmu_index": 2,
+        "fmmu_type": 1,
+        "logical_end_bit": 0,
+        "logical_start": "0x0000101c",
+        "logical_start_bit": 0,
+        "max_age_cycles": 1,
+        "physical_start": "0x080d",
+        "physical_start_bit": 3
+      },
+      "name": "drive_0",
+      "op_only_outputs": [
+        {
+          "activation": 9,
+          "index": 2
+        }
+      ],
+      "pdo_configuration": "configurable",
+      "pdo_upload_supported": true,
+      "position": 0,
+      "product_code": "0x00004020",
+      "requesting_id": "0x0041",
+      "requesting_id_supported": true,
+      "revision": "0x00000001",
+      "rx_pdos": [
+        "0x1600"
+      ],
+      "sdo_information_expectations": [
+        {
+          "bit_length": 16,
+          "data_type": "0x0006",
+          "index": "0x603f",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0006",
+          "index": "0x6040",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0006",
+          "index": "0x6041",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 8,
+          "data_type": "0x0002",
+          "index": "0x6060",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 8,
+          "data_type": "0x0002",
+          "index": "0x6061",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x6064",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x606c",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0003",
+          "index": "0x6071",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0003",
+          "index": "0x6077",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x607a",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x60ff",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        }
+      ],
+      "serial": "0x00000001",
+      "sii_dc_mode": {
+        "assign_activate": 768,
+        "cycle_time0_ns": 1000000,
+        "description": "One millisecond distributed-clock synchronization",
+        "name": "DcSync",
+        "shift_time0_ns": 0,
+        "shift_time1_ns": 0,
+        "sync0_cycle_factor": 1,
+        "sync1_cycle_factor": 0
+      },
+      "sii_enabled_sync_managers": 15,
+      "sii_fmmu_count": 3,
+      "sii_fmmu_usages": [
+        "outputs",
+        "inputs",
+        "sync_manager_status",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused"
+      ],
+      "sii_sync_manager_count": 4,
+      "station_address": "0x1001",
+      "transition_timeouts": {
+        "back_to_init_ns": 5500000000,
+        "back_to_safeop_ns": 250000000,
+        "preop_ns": 3500000000,
+        "safeop_to_op_ns": 12000000000
+      },
+      "tx_pdos": [
+        "0x1a00"
+      ],
+      "vendor_id": "0x0000e500",
+      "watchdog": {
+        "divider": 2500,
+        "process_data_intervals": 100
+      }
+    }
+  ]
+}

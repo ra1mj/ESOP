@@ -1692,8 +1692,6 @@
       "mailbox_failures": 0,
       "dc_failures": 0,
       "al_failures": 0,
-      "i2c_nack": 0,
-      "i2c_timeout": 0,
       "capture_lost": 21984638,
       "rx_budget_exhausted": 0
     },

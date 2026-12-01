@@ -111,8 +111,6 @@ pub struct ErrorMeasurements {
     pub mailbox_failures: u64,
     pub dc_failures: u64,
     pub al_failures: u64,
-    pub i2c_nack: u64,
-    pub i2c_timeout: u64,
     pub capture_lost: u64,
     pub rx_budget_exhausted: u64,
 }
@@ -282,16 +280,7 @@ impl RunEvidenceCollector {
     pub fn record_capture_loss(&mut self, lost: u64) {
         self.errors.capture_lost = self.errors.capture_lost.saturating_add(lost);
     }
-    pub fn record_auxiliary_errors(
-        &mut self,
-        i2c_nack: u64,
-        i2c_timeout: u64,
-        mailbox: u64,
-        dc: u64,
-        al: u64,
-    ) {
-        self.errors.i2c_nack = self.errors.i2c_nack.saturating_add(i2c_nack);
-        self.errors.i2c_timeout = self.errors.i2c_timeout.saturating_add(i2c_timeout);
+    pub fn record_auxiliary_errors(&mut self, mailbox: u64, dc: u64, al: u64) {
         self.errors.mailbox_failures = self.errors.mailbox_failures.saturating_add(mailbox);
         self.errors.dc_failures = self.errors.dc_failures.saturating_add(dc);
         self.errors.al_failures = self.errors.al_failures.saturating_add(al);

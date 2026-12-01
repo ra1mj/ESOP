@@ -911,13 +911,13 @@ impl<const JOBS: usize, const OPS: usize> PdoConfigBatch<JOBS, OPS> {
                 )))
             };
         }
-        if let Some(owner) = self.transport_owner {
-            if self.mailbox.owns_transport() {
-                self.transport_states[owner] =
-                    Some(self.mailbox.release_transport_state().map_err(|error| {
-                        PdoConfigBatchError::Configuration(PdoConfigError::Mailbox(error))
-                    })?);
-            }
+        if let Some(owner) = self.transport_owner
+            && self.mailbox.owns_transport()
+        {
+            self.transport_states[owner] =
+                Some(self.mailbox.release_transport_state().map_err(|error| {
+                    PdoConfigBatchError::Configuration(PdoConfigError::Mailbox(error))
+                })?);
         }
         let index = match self
             .transport_stations

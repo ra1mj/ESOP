@@ -22,9 +22,21 @@ pub struct SlaveConfig {
     pub dc: bool,
 }
 impl SlaveConfig {
+    pub(crate) const fn has_mailbox(self) -> bool {
+        self.sii.len() > 0x20 && self.sii[0x20] != 0
+    }
+
     pub(crate) fn validate(self) -> Result<(), SimError> {
-        if self.sii.len() < 0x40
-            || self.sii[0x1d] as usize > MAILBOX
+        if self.sii.len() < 0x40 {
+            return Err(SimError::InvalidConfiguration);
+        }
+        if !self.has_mailbox() {
+            if self.sii[0x1c..=0x1f].iter().any(|&w| w != 0) {
+                return Err(SimError::InvalidConfiguration);
+            }
+            return Ok(());
+        }
+        if self.sii[0x1d] as usize > MAILBOX
             || self.sii[0x1f] as usize > MAILBOX
             || self.sii[0x1d] < 16
             || self.sii[0x1f] < 16
@@ -209,17 +221,19 @@ impl Esc {
         ]);
         value.low[0x110..0x112].copy_from_slice(&0x0a30u16.to_le_bytes());
         value.low[0x130] = 1;
-        for (i, (address, capacity, control)) in [
-            (config.sii[0x1c], config.sii[0x1d], 0x26),
-            (config.sii[0x1e], config.sii[0x1f], 0x22),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            value.sm[i][..2].copy_from_slice(&address.to_le_bytes());
-            value.sm[i][2..4].copy_from_slice(&capacity.to_le_bytes());
-            value.sm[i][4] = control;
-            value.sm[i][6] = 1;
+        if config.has_mailbox() {
+            for (i, (address, capacity, control)) in [
+                (config.sii[0x1c], config.sii[0x1d], 0x26),
+                (config.sii[0x1e], config.sii[0x1f], 0x22),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                value.sm[i][..2].copy_from_slice(&address.to_le_bytes());
+                value.sm[i][2..4].copy_from_slice(&capacity.to_le_bytes());
+                value.sm[i][4] = control;
+                value.sm[i][6] = 1;
+            }
         }
         // Application-side initial OD, independent of any requested transfer.
         for (index, data) in [(0x1000, 0x0002_0192u32), (0x1018, 0), (0x2000, 0)] {
@@ -261,22 +275,29 @@ impl Esc {
                         let packed = (object as u32) << 16 | (sub as u32) << 8 | bits as u32;
                         let _ = self.set_object(index, (entry + 1) as u8, &packed.to_le_bytes());
                     }
-                    let assignment = if kind == 51 { 0x1c12 } else { 0x1c13 };
-                    let n = self
-                        .object(assignment, 0)
-                        .and_then(|b| b.first())
-                        .copied()
-                        .unwrap_or(0);
-                    let _ = self.set_object(assignment, n + 1, &index.to_le_bytes());
-                    let _ = self.set_object(assignment, 0, &[n + 1]);
+                    let sm = (self.config.sii[start + 1] >> 8) as u8;
+                    if sm < 16 {
+                        let assignment = 0x1c10u16 + u16::from(sm);
+                        let n = self
+                            .object(assignment, 0)
+                            .and_then(|b| b.first())
+                            .copied()
+                            .unwrap_or(0);
+                        let _ = self.set_object(assignment, n + 1, &index.to_le_bytes());
+                        let _ = self.set_object(assignment, 0, &[n + 1]);
+                    }
                 }
             }
             cursor += 2 + words;
         }
     }
 
+    fn first_pdo_sm(&self) -> usize {
+        if self.config.has_mailbox() { 2 } else { 0 }
+    }
+
     fn pdo_field(&self, sm: usize, index: u16, sub: u8) -> Option<(usize, usize)> {
-        let assignment = if sm == 2 { 0x1c12 } else { 0x1c13 };
+        let assignment = 0x1c10u16 + sm as u16;
         let count = *self.object(assignment, 0)?.first()? as usize;
         let mut bit = 0;
         for group in 1..=count {
@@ -299,31 +320,37 @@ impl Esc {
         None
     }
     fn application_read(&self, index: u16, sub: u8) -> u64 {
-        let Some((offset, bits)) = self.pdo_field(2, index, sub) else {
-            return 0;
-        };
-        if bits > 64 || offset + bits > RAM_BYTES * 8 {
-            return 0;
+        for sm in self.first_pdo_sm()..16 {
+            let Some((offset, bits)) = self.pdo_field(sm, index, sub) else {
+                continue;
+            };
+            if bits == 0 || bits > 64 || offset + bits > RAM_BYTES * 8 {
+                return 0;
+            }
+            let mut value = 0;
+            for bit in 0..bits {
+                value |= (((self.ram[sm][(offset + bit) / 8] >> ((offset + bit) % 8)) & 1) as u64)
+                    << bit;
+            }
+            return value;
         }
-        let mut value = 0;
-        for bit in 0..bits {
-            value |=
-                (((self.ram[2][(offset + bit) / 8] >> ((offset + bit) % 8)) & 1) as u64) << bit;
-        }
-        value
+        0
     }
     fn application_write(&mut self, index: u16, sub: u8, value: u64) {
-        let Some((offset, bits)) = self.pdo_field(3, index, sub) else {
+        for sm in self.first_pdo_sm()..16 {
+            let Some((offset, bits)) = self.pdo_field(sm, index, sub) else {
+                continue;
+            };
+            if bits == 0 || bits > 64 || offset + bits > RAM_BYTES * 8 {
+                return;
+            }
+            for bit in 0..bits {
+                let destination = &mut self.ram[sm][(offset + bit) / 8];
+                let mask = 1 << ((offset + bit) % 8);
+                *destination =
+                    (*destination & !mask) | ((((value >> bit) & 1) as u8) << ((offset + bit) % 8));
+            }
             return;
-        };
-        if bits > 64 || offset + bits > RAM_BYTES * 8 {
-            return;
-        }
-        for bit in 0..bits {
-            let destination = &mut self.ram[3][(offset + bit) / 8];
-            let mask = 1 << ((offset + bit) % 8);
-            *destination =
-                (*destination & !mask) | ((((value >> bit) & 1) as u8) << ((offset + bit) % 8));
         }
     }
 
@@ -451,7 +478,7 @@ impl Esc {
             0x800..=0x87f => {
                 let sm = (a - 0x800) / 8;
                 let offset = a % 8;
-                if offset == 5 && sm < 2 {
+                if offset == 5 && self.config.has_mailbox() && sm < 2 {
                     if (sm == 0 && self.send_full) || (sm == 1 && self.receive_full) {
                         8
                     } else {
@@ -493,7 +520,12 @@ impl Esc {
                 if offset != 5 {
                     self.sm[sm][offset] = if offset == 6 { value & 0xc3 } else { value };
                 }
-                if sm == 1 && offset == 6 && self.repeat_ack && value & 2 != self.sm[sm][7] & 2 {
+                if self.config.has_mailbox()
+                    && sm == 1
+                    && offset == 6
+                    && self.repeat_ack
+                    && value & 2 != self.sm[sm][7] & 2
+                {
                     self.sm[sm][7] = (self.sm[sm][7] & !2) | (value & 2);
                     if self.previous_valid {
                         self.receive = self.previous;
@@ -513,19 +545,22 @@ impl Esc {
         {
             return false;
         }
-        let recv = self.sm_start(1) as usize;
-        if address as usize >= recv && (address as usize) < recv + self.sm_len(1) {
-            let offset = address as usize - recv;
-            if !self.sm_enabled(1) || offset + data.len() > self.sm_len(1) || !self.receive_full {
-                return false;
+        if self.config.has_mailbox() {
+            let recv = self.sm_start(1) as usize;
+            if address as usize >= recv && (address as usize) < recv + self.sm_len(1) {
+                let offset = address as usize - recv;
+                if !self.sm_enabled(1) || offset + data.len() > self.sm_len(1) || !self.receive_full
+                {
+                    return false;
+                }
+                data.copy_from_slice(&self.receive[offset..offset + data.len()]);
+                if offset + data.len() == self.sm_len(1) {
+                    self.receive_full = false;
+                }
+                return true;
             }
-            data.copy_from_slice(&self.receive[offset..offset + data.len()]);
-            if offset + data.len() == self.sm_len(1) {
-                self.receive_full = false;
-            }
-            return true;
         }
-        for i in 2..16 {
+        for i in self.first_pdo_sm()..16 {
             let start = self.sm_start(i) as usize;
             if address as usize >= start
                 && (address as usize) < start + self.sm_len(i)
@@ -550,19 +585,21 @@ impl Esc {
         {
             return false;
         }
-        let send = self.sm_start(0) as usize;
-        if address as usize >= send && (address as usize) < send + self.sm_len(0) {
-            let offset = address as usize - send;
-            if !self.sm_enabled(0) || self.send_full || offset + data.len() > self.sm_len(0) {
-                return false;
+        if self.config.has_mailbox() {
+            let send = self.sm_start(0) as usize;
+            if address as usize >= send && (address as usize) < send + self.sm_len(0) {
+                let offset = address as usize - send;
+                if !self.sm_enabled(0) || self.send_full || offset + data.len() > self.sm_len(0) {
+                    return false;
+                }
+                self.send[offset..offset + data.len()].copy_from_slice(data);
+                if offset + data.len() == self.sm_len(0) {
+                    self.send_full = true;
+                }
+                return true;
             }
-            self.send[offset..offset + data.len()].copy_from_slice(data);
-            if offset + data.len() == self.sm_len(0) {
-                self.send_full = true;
-            }
-            return true;
         }
-        for i in 2..16 {
+        for i in self.first_pdo_sm()..16 {
             let start = self.sm_start(i) as usize;
             if address as usize >= start
                 && (address as usize) < start + self.sm_len(i)
@@ -645,7 +682,8 @@ impl Esc {
         // A process-data transition requires actual enabled SMs and FMMUs;
         // INIT/PREOP remain possible before process configuration.
         if matches!(state, 4 | 8)
-            && (!self.sm_enabled(3) || !self.fmmu.iter().any(|f| f[12] & 1 != 0))
+            && (!(self.first_pdo_sm()..16).any(|i| self.sm_enabled(i))
+                || !self.fmmu.iter().any(|f| f[12] & 1 != 0))
         {
             self.al_fault(0x1d);
             return;
@@ -695,13 +733,12 @@ impl Esc {
                 if matches!(command, 10 | 12)
                     && f[11] & 1 != 0
                     && matches!(self.low[0x130] & 15, 4 | 8)
+                    && let Some(value) = self.process_read(p / 8, now)
                 {
-                    if let Some(value) = self.process_read(p / 8, now) {
-                        let mask = 1 << (d % 8);
-                        data[d as usize / 8] =
-                            (data[d as usize / 8] & !mask) | (((value >> (p % 8)) & 1) << (d % 8));
-                        did_read = true;
-                    }
+                    let mask = 1 << (d % 8);
+                    data[d as usize / 8] =
+                        (data[d as usize / 8] & !mask) | (((value >> (p % 8)) & 1) << (d % 8));
+                    did_read = true;
                 }
                 if matches!(command, 11 | 12)
                     && f[11] & 2 != 0
@@ -727,7 +764,7 @@ impl Esc {
         if (0x800..0x880).contains(&address) {
             return Some(self.raw_read(address as u16, now));
         }
-        for i in 2..16 {
+        for i in self.first_pdo_sm()..16 {
             let start = self.sm_start(i) as u64;
             if self.sm_enabled(i)
                 && address >= start
@@ -740,7 +777,7 @@ impl Esc {
         None
     }
     fn process_write(&mut self, address: u64, bit: u8, value: u8) -> bool {
-        for i in 2..16 {
+        for i in self.first_pdo_sm()..16 {
             let start = self.sm_start(i) as u64;
             if self.sm_enabled(i)
                 && address >= start
@@ -759,7 +796,12 @@ impl Esc {
         if !self.online {
             return;
         }
-        if self.send_full && !self.receive_full && self.sm_enabled(0) && self.sm_enabled(1) {
+        if self.config.has_mailbox()
+            && self.send_full
+            && !self.receive_full
+            && self.sm_enabled(0)
+            && self.sm_enabled(1)
+        {
             self.process_mailbox();
             self.send_full = false;
         }
@@ -771,7 +813,10 @@ impl Esc {
             SlaveKind::Io => {
                 self.digital_outputs = self.application_read(0x7000, 1) as u16;
                 self.digital_inputs = self.digital_outputs;
-                self.application_write(0x6000, 1, self.digital_inputs as u64);
+                for sub in 1..=16u8 {
+                    let v = self.application_read(0x7000, sub);
+                    self.application_write(0x6000, sub, v);
+                }
             }
             SlaveKind::Generic => {}
         }

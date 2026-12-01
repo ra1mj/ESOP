@@ -3,7 +3,7 @@
 - 文档版本：1.2
 - 日期：2026-09-25
 - 状态：设计基线；HostObservation、固定证据 ABI、有界 RuntimeIncident 相关器、同类事件窗口聚合、RuntimeAgent 门面、能力预检结果模型、Rust/Aya CO-RE loader、tracepoint attach、ringbuf 解码桥、有界硬 IRQ/softirq 时长证据、按 EtherType/ifindex 聚合的 `kfree_skb` 丢包证据、有界 cpufreq policy 限频 episode、Zenoh gateway stall 和 Linux raw-port syscall stall 证据已实现；托管 Linux 已覆盖 gateway/raw-port 共享 marker、进程 leader 退出、独立 cgroup v2 单进程 OOM victim、精确 TID 调度迁移、受控 wake-to-switch runqueue、受控 loopback `NET_RX` softirq、受控 virtual-veth unhandled-EtherType 接收丢包、受控 x86_64 匿名页首次写入 page-fault 链，以及生产 4 MiB ringbuf 饱和/loss 投影和 epoch unload/reload 恢复的 verifier/load/真实 attach/ringbuf/相关器资格；缺少 BTF/ringbuf/attach、verifier 拒绝和权限不足仍只具备策略模型覆盖，生产目标内核、真实 transport/物理 NIC/自然负载根因、全局 OOM/受害 TGID 与 cgroup 归因、硬 IRQ 与持续压力/限频注入、物理网卡/driver/NAPI/qdisc/队列压力丢包、页错误内存压力/major-minor 归因、开销和其余 hook 资格仍需单独完成
-- 上游需求：[ESOP 软件产品需求文档](esop-software-prd.md) FR-047 至 FR-052、NFR-018
+- 架构基线：[ESOP 系统架构与设计基线](architecture.md)
 
 ## 1. 设计结论
 

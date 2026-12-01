@@ -3,7 +3,9 @@ use esop_ethercat_core::{
     DatagramPlan, DmaDescriptorRing, DmaOwner, EthercatMaster, FramePlan, MasterConfig,
     NoopDmaCache, RxSlotState,
 };
-use esop_ethercat_linux_port::{Cia402DriveSimulator, SimulatedPort};
+#[path = "support/sim.rs"]
+mod sim;
+
 use esop_lifecycle_guard::{
     AxisDirective, AxisStopPolicy, GateId, GuardPolicy, LifecycleError, LifecycleGuard,
     LifecycleState, MotionPermit, StopAction,
@@ -14,6 +16,7 @@ use esop_profile_cia402::{
     Cia402AxisBank, Cia402MotionGate, Cia402PdoCommand, Cia402PdoField, Cia402PdoMap, Cia402Target,
     DriveRequest, OperatingMode,
 };
+use sim::{Cia402DriveSimulator, SimulatedPort};
 
 #[test]
 fn public_simulator_runs_a_preplanned_multi_datagram_cycle() {

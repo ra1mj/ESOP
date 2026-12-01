@@ -1,0 +1,212 @@
+{
+  "config_sha256": "0a3d769b9a233d8a8996fa2d8df64a73a0d676a2fabcb94ddd586f36cf4b1ce9",
+  "devices": [
+    {
+      "coe_complete_access_enabled": true,
+      "coe_complete_access_supported": true,
+      "coe_sdo_information_enabled": true,
+      "coe_sdo_information_supported": true,
+      "dc": {
+        "op_mode": "DcSync",
+        "reference_clock": true,
+        "required": true
+      },
+      "dc_sync_timing": {
+        "assign_activate": 768,
+        "cycle_time0_ns": 1000000,
+        "cycle_time1_ns": 0,
+        "shift_time0_ns": 0
+      },
+      "domain_id": 0,
+      "esi_device_name": "ESOP simulated CiA 402 drive",
+      "esi_label": "esop-sim-drive-v1",
+      "esi_semantic_sha256": "eb7e3eeaa242d32b649b3ce6c00f6f42f8ec95053e8ce6eb6c6dd87156d2737a",
+      "esi_type_name": "ESOP-SIM-402",
+      "kind": "cia402_drive",
+      "mailbox": {
+        "receive_address": 4352,
+        "receive_capacity": 64,
+        "receive_control_byte": 34,
+        "receive_sync_manager": 1,
+        "send_address": 4096,
+        "send_capacity": 64,
+        "send_control_byte": 38,
+        "send_sync_manager": 0,
+        "status_bit": {
+          "active_high": true,
+          "address": "0x080d",
+          "mask": 8
+        }
+      },
+      "mailbox_capability": "coe",
+      "mapped_mailbox_status": {
+        "domain_bit_offset": 224,
+        "domain_id": 0,
+        "enable": true,
+        "fmmu_index": 2,
+        "fmmu_type": 1,
+        "logical_end_bit": 0,
+        "logical_start": "0x0000101c",
+        "logical_start_bit": 0,
+        "max_age_cycles": 1,
+        "physical_start": "0x080d",
+        "physical_start_bit": 3
+      },
+      "name": "drive_0",
+      "op_only_outputs": [
+        {
+          "activation": 9,
+          "index": 2
+        }
+      ],
+      "pdo_configuration": "configurable",
+      "pdo_upload_supported": true,
+      "position": 0,
+      "product_code": "0x00004020",
+      "requesting_id": "0x0041",
+      "requesting_id_supported": true,
+      "revision": "0x00000001",
+      "rx_pdos": [
+        "0x1600"
+      ],
+      "sdo_information_expectations": [
+        {
+          "bit_length": 16,
+          "data_type": "0x0006",
+          "index": "0x603f",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0006",
+          "index": "0x6040",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0006",
+          "index": "0x6041",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 8,
+          "data_type": "0x0002",
+          "index": "0x6060",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 8,
+          "data_type": "0x0002",
+          "index": "0x6061",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x6064",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x606c",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0003",
+          "index": "0x6071",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 16,
+          "data_type": "0x0003",
+          "index": "0x6077",
+          "required_access": 9,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x607a",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        },
+        {
+          "bit_length": 32,
+          "data_type": "0x0004",
+          "index": "0x60ff",
+          "required_access": 6,
+          "slave_position": 0,
+          "subindex": 0
+        }
+      ],
+      "serial": "0x00000001",
+      "sii_dc_mode": {
+        "assign_activate": 768,
+        "cycle_time0_ns": 1000000,
+        "description": "One millisecond distributed-clock synchronization",
+        "name": "DcSync",
+        "shift_time0_ns": 0,
+        "shift_time1_ns": 0,
+        "sync0_cycle_factor": 1,
+        "sync1_cycle_factor": 0
+      },
+      "sii_enabled_sync_managers": 15,
+      "sii_fmmu_count": 3,
+      "sii_fmmu_usages": [
+        "outputs",
+        "inputs",
+        "sync_manager_status",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused",
+        "unused"
+      ],
+      "sii_sync_manager_count": 4,
+      "station_address": "0x1001",
+      "transition_timeouts": {
+        "back_to_init_ns": 5500000000,
+        "back_to_safeop_ns": 250000000,
+        "preop_ns": 3500000000,
+        "safeop_to_op_ns": 12000000000
+      },
+      "tx_pdos": [
+        "0x1a00"
+      ],
+      "vendor_id": "0x0000e500",
+      "watchdog": {
+        "divider": 2500,
+        "process_data_intervals": 100
+      }
+    }
+  ],
+  "schema_version": "esop.device-inventory.v1"
+}

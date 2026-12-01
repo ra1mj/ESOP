@@ -705,10 +705,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "esop-device"
-version = "0.1.0"
-
-[[package]]
 name = "esop-ebpf-agent"
 version = "0.1.0"
 dependencies = [
@@ -737,10 +733,10 @@ dependencies = [
 name = "esop-ethercat-linux-port"
 version = "0.1.0"
 dependencies = [
- "esop-device",
  "esop-ethercat-core",
  "esop-ethercat-sim",
  "esop-lifecycle-guard",
+ "esop-master-runtime",
  "esop-procbuf",
  "esop-product-config",
  "esop-profile-cia402",
@@ -775,6 +771,37 @@ version = "0.1.0"
 dependencies = [
  "esop-ethercat-core",
  "esop-procbuf",
+ "esop-profile-cia402",
+]
+
+[[package]]
+name = "esop-master"
+version = "0.1.0"
+dependencies = [
+ "esop-ethercat-core",
+ "esop-ethercat-linux-port",
+ "esop-ethercat-sim",
+ "esop-lifecycle-guard",
+ "esop-master-runtime",
+ "esop-procbuf",
+ "esop-product-config",
+ "esop-profile-cia402",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "esop-master-runtime"
+version = "0.1.0"
+dependencies = [
+ "esop-cfggen",
+ "esop-ethercat-core",
+ "esop-ethercat-sim",
+ "esop-lifecycle-guard",
+ "esop-procbuf",
+ "esop-product-config",
  "esop-profile-cia402",
 ]
 

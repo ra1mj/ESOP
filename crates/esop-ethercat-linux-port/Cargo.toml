@@ -8,21 +8,20 @@ rust-version.workspace = true
 
 [dependencies]
 esop-ethercat-core = { path = "../esop-ethercat-core" }
-esop-lifecycle-guard = { path = "../esop-lifecycle-guard", features = ["cia402"] }
-esop-profile-cia402 = { path = "../esop-profile-cia402", features = ["ethercat"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.189"
 
 [dev-dependencies]
 esop-ethercat-sim = { path = "../esop-ethercat-sim" }
-esop-device = { path = "../esop-device" }
+esop-lifecycle-guard = { path = "../esop-lifecycle-guard", features = ["cia402", "ethercat", "procbuf"] }
+esop-master-runtime = { path = "../esop-master-runtime" }
+esop-procbuf = { path = "../esop-procbuf" }
+esop-product-config = { path = "../esop-product-config" }
+esop-profile-cia402 = { path = "../esop-profile-cia402", features = ["ethercat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
-esop-lifecycle-guard = { path = "../esop-lifecycle-guard", features = ["ethercat", "procbuf"] }
-esop-product-config = { path = "../esop-product-config" }
-esop-procbuf = { path = "../esop-procbuf" }
 
 [lib]
 name = "esop_ethercat_linux_port"

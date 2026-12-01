@@ -1,0 +1,22 @@
+[package]
+name = "esop-master-runtime"
+version = "0.1.0"
+description = "Allocation-free no_std EtherCAT master startup, cyclic, recovery, and shutdown runtime"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+esop-ethercat-core = { path = "../esop-ethercat-core" }
+esop-lifecycle-guard = { path = "../esop-lifecycle-guard", features = ["ethercat", "cia402", "procbuf"] }
+esop-procbuf = { path = "../esop-procbuf" }
+esop-product-config = { path = "../esop-product-config" }
+esop-profile-cia402 = { path = "../esop-profile-cia402", features = ["ethercat"] }
+
+[dev-dependencies]
+esop-cfggen = { path = "../esop-cfggen" }
+esop-ethercat-sim = { path = "../esop-ethercat-sim" }
+
+[lib]
+name = "esop_master_runtime"
+path = "src/lib.rs"

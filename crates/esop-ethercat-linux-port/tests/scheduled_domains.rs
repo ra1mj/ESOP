@@ -40,7 +40,9 @@ use esop_ethercat_core::{
     fixed_address, register_from_address,
 };
 use esop_ethercat_core::{RescanPhase, RescanProgress};
-use esop_ethercat_linux_port::SimulatedPort;
+#[path = "support/sim.rs"]
+mod sim;
+
 use esop_lifecycle_guard::ethercat::{
     OtherCycleFacts, ScheduledControlGate, ScheduledDomainQuality, cyclic_quality_from_schedule,
     other_cycle_facts_from_control_cycle, other_cycle_facts_from_production_service_cycle,
@@ -49,6 +51,7 @@ use esop_lifecycle_guard::stop_cycle::{
     ScheduledAuxiliaryOutputs, ScheduledProductionCycleOwner, ScheduledProductionPhase,
 };
 use esop_lifecycle_guard::{GateId, GuardPolicy, LifecycleAction, LifecycleGuard, MotionPermit};
+use sim::SimulatedPort;
 
 mod generated_product {
     include!(concat!(

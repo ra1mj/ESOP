@@ -4,7 +4,10 @@ use esop_ethercat_core::{
     EthercatMaster, FramePlan, MasterConfig, PdoDirection, PdoRegistrationRequest, SlaveCopyPlan,
     SlaveCopyStatus,
 };
-use esop_ethercat_linux_port::SimulatedPort;
+#[path = "support/sim.rs"]
+mod sim;
+
+use sim::SimulatedPort;
 
 #[test]
 fn master_receives_source_then_sends_qualified_target_and_safe_fallback() {

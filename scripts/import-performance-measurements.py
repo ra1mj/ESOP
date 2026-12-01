@@ -20,7 +20,7 @@ SOURCES = {"sim", "pcap_replay", "linux_raw"}
 ERROR_KEYS = {
     "deadline_miss", "wkc_mismatch", "frame_timeout", "rx_overflow", "tx_starvation",
     "unmatched", "corrupt", "consumer_rejections", "link_down", "mailbox_failures",
-    "dc_failures", "al_failures", "i2c_nack", "i2c_timeout", "capture_lost", "rx_budget_exhausted",
+    "dc_failures", "al_failures", "capture_lost", "rx_budget_exhausted",
 }
 RESOURCE_KEYS = {"core_arena_bytes", "procbuf_bytes", "dma_bytes", "rt_stack_peak_bytes", "text_rodata_bytes", "rt_cpu_percent"}
 LATENCY_KEYS = {"release_jitter_abs", "fast_path", "rx_round_trip"}

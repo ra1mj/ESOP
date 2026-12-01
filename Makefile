@@ -10,7 +10,10 @@ CFGGEN_ARTIFACTS := device_inventory.json esop_product_config.h esop_product_con
 SOAK_CYCLES ?= 3600000
 SOAK_CAPTURE_LIMIT ?= 100000
 
-.PHONY: cfggen-master-examples test-master-software test-master-soak
+.PHONY: cfggen-master-examples test-master-software test-master-soak test-hardware-probe
+
+test-hardware-probe:
+	python3 scripts/test-hardware-probe.py --cargo "$(CARGO)"
 
 cfggen-master-examples:
 	python3 scripts/check-master-product-fixtures.py --cargo "$(CARGO)"
@@ -86,6 +89,7 @@ no-std:
 	fi
 	$(CARGO) check -p esop-ethercat-core --target $(RUST_TARGET)
 	$(CARGO) check -p esop-product-config --target $(RUST_TARGET)
+	$(CARGO) check -p esop-master-runtime --target $(RUST_TARGET)
 	$(CARGO) check -p esop-ethercat-sim --target $(RUST_TARGET)
 
 # GCC checks the C syntax and ABI declarations without requiring a BPF target.
@@ -180,4 +184,4 @@ zenoh-check:
 setup-rust:
 	$(RUSTUP) target add $(RUST_TARGET)
 
-ci: fmt-check check test lint release no-std bpf-syntax capability-manifest proto-schema cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification measurement-import-tests zenoh-check test-master-software
+ci: fmt-check check test lint release no-std bpf-syntax capability-manifest proto-schema cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification measurement-import-tests zenoh-check test-master-software test-hardware-probe

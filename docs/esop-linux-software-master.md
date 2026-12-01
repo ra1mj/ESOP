@@ -1,11 +1,39 @@
 # Linux 软件主站运行与验收
 
-本交付按原始软件 PRD 的 R0–R2/P0 建立 Linux 软件闭环。单片机端和真实
-硬件资格按本次范围延后；软件场景成功与硬件 `qualified` 使用不同结论。
+ESOP 通过 `#![no_std]` 可复用主站组合库 [`esop-master-runtime`](../crates/esop-master-runtime) 建立完整的 Linux 软件主站闭环，并提供两个面向不同用途的可执行入口：
 
-## 运行
+1. **`esop-master`（[`crates/esop-master`](../crates/esop-master)）**：编译期绑定生成产品配置的独立主站可执行程序，默认以 1 ms 单轴仿真运行，支持 `single-axis`、`dual-axis` 及 `ESOP_MASTER_PRODUCT_RS` 外部绑定产品，覆盖有限周期与连续运行、`SIGINT`/`SIGTERM` 触发的有界受控停机关闭，以及 PCAP 录制和精确回放。
+2. **`r0_r2`（[`crates/esop-ethercat-linux-port/examples/r0_r2.rs`](../crates/esop-ethercat-linux-port/examples/r0_r2.rs)）**：多模式（`csp`/`csv`/`cst`）、多负载等级（`Q1`/`Q2`/`Q4`/`Q4-baseline`）与六类故障注入软件资格验证夹具。
+
+软件场景通过与硬件 `qualified` 严格区分；所有软件运行与导入报告均保持 `hardware_qualified = false` 与 `qualification.passed = false`。
+
+## 1. 运行 `esop-master` 可执行程序
 
 在仓库根目录执行：
+
+```bash
+cargo run -p esop-master -- --help
+
+# 默认 1 ms 单轴仿真运行 200 拍并执行有界受控停机关闭
+cargo run --release -p esop-master -- \
+  --output-dir build/master/single-sim
+
+# 运行双轴加 IO 产品，录制完整 PCAP + sidecar 后精确回放
+cargo run --release -p esop-master -- \
+  --product dual-axis --backend sim --cycles 500 \
+  --pcap build/master/dual/trace.pcap \
+  --sidecar build/master/dual/trace.json \
+  --output-dir build/master/dual
+
+cargo run --release -p esop-master -- \
+  --product dual-axis --backend replay --cycles 500 \
+  --pcap build/master/dual/trace.pcap \
+  --sidecar build/master/dual/trace.json
+```
+
+通过环境变量 `ESOP_MASTER_PRODUCT_RS=/abs/path/to/esop_product_config.rs` 编译 `esop-master` 时，`--product bound`（并自动作为默认产品）会静态编译挂载该自定义 `esop-cfggen` 产物。`--continuous` 模式持续运行直至收到 `SIGINT`/`SIGTERM`（或达到可选 `--max-cycles`），随后撤销命令有效性与运动许可并在 `--shutdown-timeout-ms` 期限内完成受控停机闭环。`--backend raw --iface <NIC>` 在物理网口上始终强制抑制运动使能。
+
+## 2. 运行 `r0_r2` 负载与故障验证夹具
 
 ```bash
 cargo run -p esop-ethercat-linux-port --example r0_r2 -- --help
@@ -14,31 +42,19 @@ cargo run --release -p esop-ethercat-linux-port --example r0_r2 -- \
   --output-dir build/r0-r2/sim
 ```
 
-默认产品是两个独立 CiA 402 轴加一个 DI/DO 从站，1 ms 虚拟周期。
-未知场景会在打开端口前拒绝；`q1`、`q2`、`q4`、`q4-baseline` 会规范化为表中名称，
-捕获、运行记录和离线导入使用相同场景标识。
-`--mode csv`、`--mode cst` 选择各自冻结的生成配置。程序执行真实 EtherCAT
-字节流、SII/寄存器/PDO 回读、生命周期许可、停止和新 permit 恢复，不向主站
-注入完成状态。虚拟 ESC 独立计算寻址、SM/FMMU 访问和 WKC。
-AL/DL 监测的时间界限会随周期所有者传递，并在运动输出前重新检查；已经接受的
-报文记录保持真实，随后发现过期时按生命周期策略请求停止。
+默认产品包含两个独立 CiA 402 轴加一个 DI/DO 从站，1 ms 虚拟周期。未知场景在打开端口前直接拒绝；`q1`、`q2`、`q4`、`q4-baseline` 自动规范化为标准场景名。`--mode csv`、`--mode cst` 选择各自冻结的生成配置。程序通过 `MasterStartup -> MasterReady -> MasterRuntime` 驱动真实 EtherCAT 线上字节流、SII/寄存器/PDO 回读、生命周期许可、受控停机和新纪元 `MotionPermit` 恢复；虚拟 ESC 独立计算寻址、SM/FMMU 访问和 WKC。
 
 | 场景 | 轴/从站 | 周期 | PDO 字节 | 主要覆盖 |
 | --- | --- | --- | --- | --- |
-| `full` | 2/3 | 1 ms | 66 | 三模式、IO、SDO、停止、重新准入、虚拟 I2C |
-| `Q1` | 32/32 | 1 ms | 904 | 首轴集成 IO，单 Domain、DC、32 轴生命周期 |
-| `Q2` | 16/17 | 500 μs | 459 | 双 Domain、DC、IO、I2C 故障隔离 |
-| `Q4` | 16/17 | 1 ms | 459 | 持续八请求、1 KiB SDO 写入及逐字节回读 |
-| `Q4-baseline` | 16/17 | 1 ms | 459 | 相同冻结拓扑与运行序列，不提交 SDO 压力 |
+| `full` | 2/3 | 1 ms | 66 | CSP/CSV/CST 三模式、从站间 IO 镜像拷贝、8 路 1 KiB SDO、停机与重新准入 |
+| `Q1` | 32/32 | 1 ms | 904 | 首轴集成 IO 复合从站、单 Domain、DC、32 轴生命周期 |
+| `Q2` | 16/17 | 500 μs | 459 | 双 Domain 多速率调度、DC 同步、16 轴加独立 IO 从站 |
+| `Q4` | 16/17 | 1 ms | 459 | 双 Domain 下持续 8 个并发 1 KiB SDO 下载与逐字节上传校验 |
+| `Q4-baseline` | 16/17 | 1 ms | 459 | 与 Q4 相同冻结拓扑与运行序列，不提交 SDO 压力，作 P99 回归基线 |
 
-故障场景包括 `command_expiry`、`dc_fault`、`wkc_fault`、`link_fault`、
-`drive_fault`、`supervisor_restart`。驱动故障通过显式维护请求发出一次
-`0x0080`，随后确认零 Controlword；这不会自行清除生命周期锁存或授予运动许可。
+故障注入场景包括 `command_expiry`、`dc_fault`、`wkc_fault`、`link_fault`、`drive_fault`、`supervisor_restart`。驱动故障通过显式维护请求发出一次 `0x0080` 脉冲并确认零 `controlword` 闭环；这不会自动清除生命周期故障锁存或重授运动许可。
 
-`raw` 后端仅在 Linux 编译，显式指定 `--iface`，保持运动 inhibit；它仍要求
-网络匹配编译时生成产品。该入口不提供任意设备自动兼容或发布资格。
-
-## 回放和证据
+## 3. 回放和证据
 
 ```bash
 cargo run --release -p esop-ethercat-linux-port --example r0_r2 -- \
@@ -47,20 +63,15 @@ cargo run --release -p esop-ethercat-linux-port --example r0_r2 -- \
   --output-dir build/r0-r2/replay
 ```
 
-回放要求产品、场景、周期和方向 sidecar 一致。每次 TX 必须逐字节匹配，RX 仅
-在记录时间可用；不改写地址、index 或 WKC。当前完整回放合同针对本夹具的确定性
-捕获；缺少方向/绑定信息的第三方 PCAP 不作为完整场景输入。
+回放要求产品哈希、场景、周期数和方向 sidecar 完全匹配：每次 TX 必须逐字节且逐时间戳匹配，RX 仅在记录时间到达后交付，不改写地址、index 或 WKC。
 
-每次运行输出：
+每次 `r0_r2` 运行输出：
 
-- `scenario.json`：实际轴/从站/周期、OP、PDO/DC、SDO、停止/恢复、状态与事件摘要。
-- `run.json`：完整周期数、直方图、最大值、错误、SDO 容量、流摘要和软件结论。
-- `allocations.json`：激活调用区间的分配、释放、重分配；成功场景要求全部为零。
-- `trace.pcap`、`trace.json`、`capture-policy.json`：有限容量原始捕获及明确方向。
-- `config.json`、`topology.json`：供导入器核验的原始产品和拓扑文件。
-
-捕获容量耗尽时保留前缀并计数，完整流 SHA、周期、错误及最大值仍覆盖整个运行。
-前缀不能作为完整回放输入。`--capture-limit` 可配置该固定容量。
+- `scenario.json`：实际轴/从站/周期、启动动作数、OP、PDO/DC、SDO、停机确认次数、重新准入与最终状态摘要。
+- `run.json`：完整周期数、512 桶延迟直方图、最大值、错误计数、SDO 容量、流式 SHA-256 摘要和软件结论。
+- `allocations.json`：激活区间堆分配、释放、重分配计数；通过场景要求全部为零。
+- `trace.pcap`、`trace.json`、`capture-policy.json`：有界容量原始帧捕获及方向元数据；容量耗尽时保留前缀并记录 `lost_records`，完整流 SHA 与统计仍覆盖全程，但截断前缀不可用于完整回放。
+- `config.json`、`topology.json`：供离线性能导入器核验的产品和拓扑文件。
 
 ```bash
 python3 scripts/import-performance-measurements.py \
@@ -69,64 +80,14 @@ python3 scripts/import-performance-measurements.py \
   --output build/r0-r2/sim/performance.json
 ```
 
-导入器核验实际文件 SHA、commit、拓扑、样本数、直方图和 SDO 容量，并始终保持
-软件报告 `qualification.passed=false`。Q4 可通过 `--baseline` 导入相同产品/
-拓扑/周期/来源的无负载报告，计算实测 P99 回归；不能提交一个无文件证据的 baseline hash。
-基线必须完成软件场景、激活后零分配，且没有提交过 SDO 负载；失败或部分运行不能充当空载参考。
-release jitter 使用 port 时间，fast path 使用 host 单调时间，RX round trip 使用
-匹配 TX 后实际观察到 RX 的 port 轮询时间；虚拟总线时间不等于宿主执行时长。
-RX timing 只统计可明确匹配的每周期最大值。索引在未收到响应前再次使用时，该索引的
-RTT 在本次捕获中保持不可用；缺失观测不会填成零延迟。`run.rx_round_trip_samples`
-记录实际覆盖周期数；旧版记录没有这个字段时，导入结果明确标为覆盖未知。
-字节量和 payload span 是软件观测量，尚非完整 memcpy/DMA 仪器测量；未知目标
-arena、stack、DMA、CPU 和代码资源保持未测量。
+导入器校验文件 SHA、Git 提交、拓扑、样本数、直方图和 SDO 容量，并强制输出 `qualification.passed = false`。Q4 可通过 `--baseline` 传入空载基线报告以计算实测 `fast_path` P99 回归率。
 
-## 自动检查与长稳入口
+## 4. 自动检查与长稳入口
 
 ```bash
-make test-master-software  # 三模式、实际 Q1/Q2/Q4、故障、回放和报告导入
-make test-master-soak      # Q4 的 3,600,000 个 1 ms 周期
-make r2-release-gate       # 发布资格必须真实 qualified
+make test-master-software  # 7 套生成配置一致性、三模式、Q1/Q2/Q4、六类故障、精确回放与报告导入
+make test-master-soak      # Q4 的 3,600,000 个 1 ms 周期（1 小时虚拟总线时间）
+make r2-release-gate       # 发布门禁（要求真实硬件 qualified 证据，当前未认证基线应拒绝通过）
 ```
 
-长稳入口执行一小时**虚拟总线时间**，同时记录实际宿主耗时和全部周期的分配/
-错误/最大值。它不能替代一小时实物 HIL 或目标实时性能测量。开发 `make ci`
-允许合法的未合格基线；当前硬件缺失时 `r2-release-gate` 应拒绝发布。
-
-已保存的[软件长稳证据](../qualification/software_master_soak.json)覆盖 360 万周期、
-16 轴/17 从站、35,520 个完成的 SDO；激活后的分配、释放、重分配均为零，
-周期通信、DC 和邮箱错误计数为零。该记录绑定源码提交和配置，明确保留抓包
-前缀损失、关闭时尚未完成的八个请求及未取得的硬件资格。
-
-## 原始 P0 证据映射
-
-以下为本阶段的软件覆盖，原 PRD 中要求 HIL、物理时间、板级 DMA/cache、真实
-缩放/制动或发布审查的部分继续保留原验收条件。
-
-| P0 ID | 软件证据与出口 |
-| --- | --- |
-| FR-001–004 | Startup/scan/AL/SII、Mapping/PDO/watchdog；独立虚拟 1/8/32 站扫描、生成产品 OP 与精确回读 |
-| FR-006 | cfggen 的六个确定性 C/Rust/JSON 产物、容量/hash 与运行时 anti-tamper 测试 |
-| FR-007–008 | `wire_qualification` 的 14 个受支持非 NOP 命令 literal bytes、M/WORD 顺序、多数据报与边界 |
-| FR-009–011 | core cycle/Domain/RX tests、完整提交、三重预算、无效/旧/重复/迟到帧；捕获回放 |
-| FR-012 | slave-copy core/Linux/owner 测试及 `full` 的双 Domain 过程映像复制 |
-| FR-014–016 | CoE/mailbox/bank 单测及 `production_sdo` 的真实 SM/MRL、1 KiB、八请求、Emergency、mapped status 和失败隔离 |
-| FR-018–019 | 现有 DC discovery/programming/SYNC/window tests、运行示例的 DC 丢锁与运动门槛 |
-| FR-020–022 | CiA 402 profile tests、三个生成模式、实际 PDS 使能、停止、维护复位和重新准入 |
-| FR-024–025 | `esop-device` 的统一状态模型、drive/IO profile tests、虚拟 I2C 的 Pending/NACK/timeout 与显式恢复 |
-| FR-026–028 | ProcBuf ABI/hash/boot/并发/过期 tests、SI/raw 命令与反馈、生成映射和 owner 发布 |
-| FR-034–036 | 固定诊断/terminal/Emergency/monitor events、年龄快照与六类故障；溢出可计数 |
-| FR-038 | artifact-bound report import、完整周期/max/error 与强制未合格的软件来源 |
-| FR-039–043 | guard/model/owner tests 和场景中的未知/失效门、停止确认、锁存、显式 clear 与新 epoch permit |
-| FR-045–046 | ProcBuf 状态/事件一致性、维护 inhibit、owner-bound Fault Reset 和配置/恢复门槛 |
-| NFR-001、017 | 真实 thread-local allocator、固定容量观测/请求、每周期完整测量与 guard tests |
-| NFR-002–003、005 | 实际 32/16/16 轴 Q1/Q2/Q4 软件场景；真实目标 jitter/WCET/P99 门槛仍由 HIL 验证 |
-| NFR-006 | 生成资源/SDO 存储预算、固定容量约束；目标 map/stack/arena 实测仍待提交 |
-| NFR-007 | 独立线格式、故障/恶帧、完整输入提交、同配置捕获回放与错误保持 |
-| NFR-008–009、011 | 现有 DMA/所有权/ProcBuf/32 位保护合同与 no_std gate；MCU 端本阶段延后 |
-| NFR-010 | 显式 rescan/reconfigure/state、真实 token handoff、故障清除不自动恢复运动 |
-| NFR-012 | Linux raw 开发入口及软件夹具；STM32/HPMicro 和物理端口资格延后 |
-| NFR-015–016 | 现有安全/独立实现/来源许可边界继续适用，软件场景不授予认证或硬件支持标签 |
-
-软件验收记录位于 `build/r0-r2/qualification/qualification.json`；CI 同时上传
-逐场景证据。能力声明以 `capability_manifest.json` 和各项限制为准。
+已保存的[软件长稳证据](../qualification/software_master_soak.json)记录了 Q4 场景下 16 轴/17 从站、360 万周期、35,520 个完成的 1 KiB SDO 请求以及激活后零堆分配，仅作为虚拟总线时间的软件回归基线，不替代真实硬件 HIL 与目标平台 WCET 测量。能力边界以 [架构与设计基线](architecture.md)、[能力清单](../capability_manifest.json) 和 [已知限制](../qualification/KNOWN_LIMITATIONS.md) 为准。

@@ -374,7 +374,7 @@ impl MailboxConfig {
             && status_bit.address >= ESC_SYNC_MANAGER_BASE + SYNC_MANAGER_STATUS_OFFSET
         {
             let relative = status_bit.address - ESC_SYNC_MANAGER_BASE - SYNC_MANAGER_STATUS_OFFSET;
-            if relative % ESC_SYNC_MANAGER_STRIDE == 0 {
+            if relative.is_multiple_of(ESC_SYNC_MANAGER_STRIDE) {
                 self.receive_sync_manager = (relative / ESC_SYNC_MANAGER_STRIDE) as u8;
             }
         }
@@ -1334,27 +1334,27 @@ impl MailboxController {
                     };
                     return self.fail(MailboxError::RemoteError(error));
                 }
-                if frame.header.protocol == MailboxProtocol::CoE {
-                    if let Ok(emergency) = CoeEmergency::parse(frame.payload) {
-                        let event = CoeEmergencyEvent::new(
-                            now_ns,
-                            self.station_address,
-                            self.generation,
-                            frame.header.counter,
-                            emergency,
-                        );
-                        if let Some(sink) = emergency_sink {
-                            let _ = sink.record(event);
-                        } else {
-                            let _ = self.emergency_queue.record(event);
-                        }
-                        self.last_delivered_counter = Some(frame.header.counter);
-                        self.pending = None;
-                        self.phase = MailboxPhase::CheckingStatus;
-                        self.poll_due_ns = now_ns.saturating_add(self.config.poll_interval_ns);
-                        self.discarded_frames = self.discarded_frames.saturating_add(1);
-                        return Ok(MailboxProgress::EmergencyConsumed);
+                if frame.header.protocol == MailboxProtocol::CoE
+                    && let Ok(emergency) = CoeEmergency::parse(frame.payload)
+                {
+                    let event = CoeEmergencyEvent::new(
+                        now_ns,
+                        self.station_address,
+                        self.generation,
+                        frame.header.counter,
+                        emergency,
+                    );
+                    if let Some(sink) = emergency_sink {
+                        let _ = sink.record(event);
+                    } else {
+                        let _ = self.emergency_queue.record(event);
                     }
+                    self.last_delivered_counter = Some(frame.header.counter);
+                    self.pending = None;
+                    self.phase = MailboxPhase::CheckingStatus;
+                    self.poll_due_ns = now_ns.saturating_add(self.config.poll_interval_ns);
+                    self.discarded_frames = self.discarded_frames.saturating_add(1);
+                    return Ok(MailboxProgress::EmergencyConsumed);
                 }
                 if frame.header.protocol != self.protocol {
                     return self.retry_or_fail(MailboxError::ProtocolMismatch, now_ns);

@@ -3,7 +3,9 @@ use esop_ethercat_core::{
     DatagramPlan, DcCyclicConfig, DcCyclicSync, DcMonitor, Domain, DomainSegment, EthercatMaster,
     FramePlan, MasterConfig, RxConsumerMux, ScheduleDomain, ScheduleTable,
 };
-use esop_ethercat_linux_port::SimulatedPort;
+#[path = "support/sim.rs"]
+mod sim;
+
 use esop_lifecycle_guard::ethercat::{OtherCycleFacts, ScheduledDomainQuality};
 use esop_lifecycle_guard::procbuf::{
     LIFECYCLE_EVENT_NO_AXIS, LIFECYCLE_TRANSITION_EVENT_CODE, LifecycleEventCursor,
@@ -14,6 +16,7 @@ use esop_lifecycle_guard::{
     GateId, GuardPolicy, LifecycleAction, LifecycleGuard, MotionPermit, StopAction,
 };
 use esop_procbuf::{ProcBuf, QualityFact, StatePage};
+use sim::SimulatedPort;
 
 #[test]
 fn received_domain_and_dc_drive_guard_and_published_quality() {

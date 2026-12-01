@@ -348,6 +348,8 @@ impl TransportHealth {
 
     fn set(&self, state: ConnectionState) {
         // A refresh racing with close must not resurrect a terminal session.
+        // Use CAS to support Rust 1.88 as well as toolchains that deprecate
+        // fetch_update in favor of the newer try_update API.
         let mut current = self.state.load(Ordering::Acquire);
         while current != STATE_CLOSED {
             match self.state.compare_exchange_weak(
@@ -356,7 +358,7 @@ impl TransportHealth {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => break,
                 Err(observed) => current = observed,
             }
         }

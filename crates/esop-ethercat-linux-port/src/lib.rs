@@ -12,11 +12,6 @@ use std::time::Instant;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-mod sim;
-
-pub use sim::Cia402DriveSimulator;
-pub use sim::SimulatedPort;
-
 /// Stable operation codes carried by the Linux raw-port uprobe ABI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]

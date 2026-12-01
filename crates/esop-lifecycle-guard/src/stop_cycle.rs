@@ -2002,8 +2002,12 @@ impl<
                 .is_some_and(|domain| core::ptr::eq(domain, self.domain))
             || match received.dc_result {
                 Ok(()) => {
-                    self.dc.last_sync_cycle() != received.report.cycle
-                        || self.dc.last_error().is_some()
+                    if self.dc.is_enabled() {
+                        self.dc.last_sync_cycle() != received.report.cycle
+                            || self.dc.last_error().is_some()
+                    } else {
+                        self.dc.last_sync_cycle() != 0 || self.dc.last_error().is_some()
+                    }
                 }
                 Err(error) => self.dc.last_error() != Some(error),
             }

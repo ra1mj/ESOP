@@ -3,7 +3,7 @@
 - 文档版本：1.0
 - 日期：2026-09-03
 - 状态：设计基线；HostObservation、固定转换审计、LifecycleSnapshot、ProcBuf lifecycle history 和 permit 拒绝审计已实现
-- 上游需求：[ESOP 软件产品需求文档](esop-software-prd.md) FR-039 至 FR-046、NFR-017
+- 架构基线：[ESOP 系统架构与设计基线](architecture.md)
 
 ## 1. 目的与安全边界
 
