@@ -1,0 +1,7 @@
+#AOCI-ROOT-MANIFEST: 1
+#Format-Version: cognition-volumes/v1
+#Locale: zh-CN
+#Project: ESOP（EtherCAT Simple Operating System）是面向机器人与机器控制的Rust实时控制运行时，以固定容量、激活后零分配的no_std EtherCAT主站、CiA 402运动控制与生命周期守卫为核心，并通过ProcBuf隔离Linux监督域IPC、Zenoh、CLI、仿真回放与eBPF观测。
+#Global-Invariants: 1)实时协议核心保持no_std且隔离OS/网络/序列化依赖，激活后容量与映射冻结、严禁堆分配，周期PDO/DC优先于控制面；2)单一实时周期所有者仅经ProcBuf与有界队列交互，IPC/Protobuf/Zenoh与eBPF观测旁路运行且绝不阻塞实时周期；3)半帧、超时或WKC失配帧严禁部分提交或污染有效状态；4)运动控制fail-closed，须具备完整新鲜的配置、拓扑、DC、驱动与Motion Permit证据，故障或监督恢复绝不自动恢复运动，CLI保持只读；5)能力声明严格受测试证据绑定，软件仿真不替代目标硬件HIL与R2资格，普通生命周期守卫不替代STO/FSoE功能安全认证。
+#Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
+#Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled
