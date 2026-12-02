@@ -672,8 +672,8 @@ impl LifecycleGuard {
 
     pub fn valid_gate_mask(&self) -> u16 {
         let mut mask = 0;
-        for index in 0..MAX_GATES {
-            if self.gates[index].valid {
+        for (index, gate) in self.gates.iter().enumerate() {
+            if gate.valid {
                 mask |= 1u16 << index;
             }
         }
@@ -682,8 +682,8 @@ impl LifecycleGuard {
 
     pub fn qualified_gate_mask(&self) -> u16 {
         let mut mask = 0;
-        for index in 0..MAX_GATES {
-            if self.gates[index].qualified {
+        for (index, gate) in self.gates.iter().enumerate() {
+            if gate.qualified {
                 mask |= 1u16 << index;
             }
         }
@@ -692,8 +692,8 @@ impl LifecycleGuard {
 
     pub fn ready_gate_mask(&self, cycle: u64) -> u16 {
         let mut mask = 0;
-        for index in 0..MAX_GATES {
-            if self.gate_ready(self.gates[index], cycle) {
+        for (index, &gate) in self.gates.iter().enumerate() {
+            if self.gate_ready(gate, cycle) {
                 mask |= 1u16 << index;
             }
         }

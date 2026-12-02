@@ -11,7 +11,7 @@ jobs:
   rust:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-none
@@ -23,7 +23,7 @@ jobs:
       - name: Run Zenoh router integration tests
         run: make test-zenoh
       - name: Upload build evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-build-evidence
           path: |
@@ -37,7 +37,7 @@ jobs:
   bpf:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install eBPF build tools
         run: |
           sudo apt-get update
@@ -51,7 +51,7 @@ jobs:
   ebpf-gateway-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -62,7 +62,7 @@ jobs:
       - name: Run privileged gateway runtime qualification
         run: make test-ebpf-gateway-runtime
       - name: Upload gateway runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-gateway-runtime-qualification
           path: build/ebpf_gateway_qualification.json
@@ -71,7 +71,7 @@ jobs:
   ebpf-raw-port-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -82,7 +82,7 @@ jobs:
       - name: Run privileged raw-port runtime qualification
         run: make test-ebpf-raw-port-runtime
       - name: Upload raw-port runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-raw-port-runtime-qualification
           path: build/ebpf_raw_port_qualification.json
@@ -91,7 +91,7 @@ jobs:
   ebpf-process-exit-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -102,7 +102,7 @@ jobs:
       - name: Run privileged process-exit runtime qualification
         run: make test-ebpf-process-exit-runtime
       - name: Upload process-exit runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-process-exit-runtime-qualification
           path: build/ebpf_process_exit_qualification.json
@@ -111,7 +111,7 @@ jobs:
   ebpf-oom-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -122,7 +122,7 @@ jobs:
       - name: Run privileged OOM runtime qualification
         run: make test-ebpf-oom-runtime
       - name: Upload OOM runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-oom-runtime-qualification
           path: build/ebpf_oom_qualification.json
@@ -131,7 +131,7 @@ jobs:
   ebpf-scheduler-migration-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -142,7 +142,7 @@ jobs:
       - name: Run privileged scheduler migration runtime qualification
         run: make test-ebpf-scheduler-migration-runtime
       - name: Upload scheduler migration runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-scheduler-migration-runtime-qualification
           path: build/ebpf_scheduler_migration_qualification.json
@@ -151,7 +151,7 @@ jobs:
   ebpf-scheduler-runqueue-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -162,7 +162,7 @@ jobs:
       - name: Run privileged scheduler runqueue runtime qualification
         run: make test-ebpf-scheduler-runqueue-runtime
       - name: Upload scheduler runqueue runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-scheduler-runqueue-runtime-qualification
           path: build/ebpf_scheduler_runqueue_qualification.json
@@ -171,7 +171,7 @@ jobs:
   ebpf-softirq-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -182,7 +182,7 @@ jobs:
       - name: Run privileged softirq runtime qualification
         run: make test-ebpf-softirq-runtime
       - name: Upload softirq runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-softirq-runtime-qualification
           path: build/ebpf_softirq_qualification.json
@@ -191,7 +191,7 @@ jobs:
   ebpf-page-fault-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -202,7 +202,7 @@ jobs:
       - name: Run privileged page-fault runtime qualification
         run: make test-ebpf-page-fault-runtime
       - name: Upload page-fault runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-page-fault-runtime-qualification
           path: build/ebpf_page_fault_qualification.json
@@ -211,7 +211,7 @@ jobs:
   ebpf-network-drop-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -222,7 +222,7 @@ jobs:
       - name: Run privileged network-drop runtime qualification
         run: make test-ebpf-network-drop-runtime
       - name: Upload network-drop runtime qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-network-drop-runtime-qualification
           path: build/ebpf_network_drop_qualification.json
@@ -231,7 +231,7 @@ jobs:
   ebpf-observability-degradation-runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -242,7 +242,7 @@ jobs:
       - name: Run privileged observability degradation qualification
         run: make test-ebpf-observability-degradation-runtime
       - name: Upload observability degradation qualification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: esop-ebpf-observability-degradation-qualification
           path: build/ebpf_observability_degradation_qualification.json

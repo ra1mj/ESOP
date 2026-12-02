@@ -754,8 +754,7 @@ impl<const OPS: usize> PdoConfigController<OPS> {
                 actual: actual_len.min(u8::MAX as usize) as u8,
             });
         }
-        for byte_index in 0..actual_len {
-            let expected = write.data[byte_index];
+        for (byte_index, &expected) in write.data.iter().enumerate().take(actual_len) {
             let actual = self.transfer.data()[byte_index];
             if actual != expected {
                 return self.fail(PdoConfigError::ReadbackValueMismatch {
