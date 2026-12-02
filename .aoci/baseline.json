@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-27T02:49:19Z",
-  "updated_at": "2026-12-01T11:52:01Z",
+  "updated_at": "2026-12-02T02:22:37Z",
   "files": {
     ".agents/skills/trellis-before-dev/SKILL.md": {
       "role": "index",
@@ -329,9 +329,9 @@
     },
     ".github/workflows/ci.yml": {
       "role": "index",
-      "sha256": "d6aaacb43cdc81c6c9ac2a369e32d7c7aa54a1887f090eae683c6a84d8da6971",
+      "sha256": "47c50a44d49464c2c25d8cc02bba587b46b3858302d98eb5c1570b53a7a947bd",
       "size": 8259,
-      "normalized_sha256": "d6aaacb43cdc81c6c9ac2a369e32d7c7aa54a1887f090eae683c6a84d8da6971"
+      "normalized_sha256": "47c50a44d49464c2c25d8cc02bba587b46b3858302d98eb5c1570b53a7a947bd"
     },
     ".gitignore": {
       "role": "index",
@@ -2807,9 +2807,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "e9e4e0f1d49f301e31530a2317dc5086105bfac84a557dd48d50e300406b76c4",
-      "size": 131539,
-      "normalized_sha256": "e9e4e0f1d49f301e31530a2317dc5086105bfac84a557dd48d50e300406b76c4"
+      "sha256": "4ff005febc6e48455be70f04cfb50b04f1ec0f7b47bcf8264f706b3cbcf5db20",
+      "size": 131567,
+      "normalized_sha256": "4ff005febc6e48455be70f04cfb50b04f1ec0f7b47bcf8264f706b3cbcf5db20"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -3563,9 +3563,9 @@
     },
     "crates/esop-ethercat-core/src/pdo_config.rs": {
       "role": "index",
-      "sha256": "016c0169391321e1e412c31501aa660e18a20cf90b6fcba0d9f19fa5fab3f8b3",
-      "size": 62307,
-      "normalized_sha256": "016c0169391321e1e412c31501aa660e18a20cf90b6fcba0d9f19fa5fab3f8b3"
+      "sha256": "144580ce374fc5d4ff19e03792e71fd1f74e471465933dabcd1f1e16775bc4e5",
+      "size": 62302,
+      "normalized_sha256": "144580ce374fc5d4ff19e03792e71fd1f74e471465933dabcd1f1e16775bc4e5"
     },
     "crates/esop-ethercat-core/src/plan.rs": {
       "role": "index",
@@ -4001,9 +4001,9 @@
     },
     "crates/esop-lifecycle-guard/src/lib.rs": {
       "role": "index",
-      "sha256": "2bfcca7446c6680b320110eeb5c0b107966709f8428321b982d803ce0b1273de",
-      "size": 94086,
-      "normalized_sha256": "2bfcca7446c6680b320110eeb5c0b107966709f8428321b982d803ce0b1273de"
+      "sha256": "07389b59503f706d5fa01ae4a4211e43d8a49a5d9c3c26debc1b0506205ef2b9",
+      "size": 94123,
+      "normalized_sha256": "07389b59503f706d5fa01ae4a4211e43d8a49a5d9c3c26debc1b0506205ef2b9"
     },
     "crates/esop-lifecycle-guard/src/maintenance.rs": {
       "role": "index",
