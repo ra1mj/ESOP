@@ -104,7 +104,7 @@ impl UnixDatagramEndpoint {
             device: metadata.dev(),
             inode: metadata.ino(),
         };
-        if let Err(error) = socket.set_nonblocking(true) {
+        if let Err(error) = configure_socket(&socket) {
             remove_owned_path(local_path, local_identity);
             return Err(EndpointError::Io(error));
         }
@@ -160,6 +160,24 @@ impl Drop for UnixDatagramEndpoint {
     fn drop(&mut self) {
         remove_owned_path(&self.local_path, self.local_identity);
     }
+}
+
+fn configure_socket(socket: &UnixDatagram) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin can default to 2 KiB per datagram and a 4 KiB receive queue.
+        // The queue also accounts for sender addresses. Leave room for the
+        // extra byte used by receive() to detect an oversized datagram.
+        let options = socket2::SockRef::from(socket);
+        if options.send_buffer_size()? < MAX_DATAGRAM_BYTES {
+            options.set_send_buffer_size(MAX_DATAGRAM_BYTES)?;
+        }
+        let receive_capacity = 2 * (MAX_DATAGRAM_BYTES + 1);
+        if options.recv_buffer_size()? < receive_capacity {
+            options.set_recv_buffer_size(receive_capacity)?;
+        }
+    }
+    socket.set_nonblocking(true)
 }
 
 fn remove_owned_path(path: &Path, expected: SocketIdentity) {
