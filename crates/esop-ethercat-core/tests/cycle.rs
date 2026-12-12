@@ -782,6 +782,30 @@ fn polled_receive_bounds_repeated_bad_frames_even_with_a_frozen_clock() {
 }
 
 #[test]
+fn dma_receive_charges_invalid_descriptors_even_when_time_stands_still() {
+    let mut config = MasterConfig::new([0xFF; 6], [1, 2, 3, 4, 5, 6]);
+    config.rx_budget_frames = 2;
+    let mut master = EthercatMaster::<2, MTU>::new(config);
+    let mut receive = master.begin_dma_receive_cycle(0, 42);
+    receive.consume_frame(&[], 0, &mut ());
+    assert!(receive.can_consume(0));
+    receive.consume_frame(&[0; MAX_ETHERNET_FRAME_LEN + 1], 0, &mut ());
+    assert!(!receive.can_consume(0));
+    let report = receive.finish(0);
+    assert_eq!(report.corrupt_frames, 2);
+    assert_eq!((report.received_frames, report.received_bytes), (0, 0));
+    assert!(report.budget_exhausted);
+    for code in [
+        EventCode::FrameCorrupt,
+        EventCode::FrameCorrupt,
+        EventCode::RxBudgetExhausted,
+    ] {
+        assert_eq!(master.diagnostics().pop().unwrap().code, code);
+    }
+    assert!(master.begin_dma_receive_cycle(0, 43).can_consume(0));
+}
+
+#[test]
 fn dma_receive_never_parses_past_its_byte_budget() {
     let mut config = MasterConfig::new([0xFF; 6], [1, 2, 3, 4, 5, 6]);
     config.rx_budget_bytes = 90;
@@ -792,6 +816,8 @@ fn dma_receive_never_parses_past_its_byte_budget() {
     let mut receive = master.begin_dma_receive_cycle(0, 42);
     receive.consume_frame(&frames[0].0[..frames[0].1], 1, &mut ());
     receive.consume_frame(&frames[1].0[..frames[1].1], 2, &mut ());
+    assert!(!receive.can_consume(2));
+    receive.consume_frame(&[0; 8], 2, &mut ());
     let report = receive.finish(2);
     assert_eq!(report.received_frames, 1);
     assert_eq!(report.received_bytes, 64);

@@ -242,6 +242,7 @@ impl CycleReport {
 pub struct DmaReceiveCycle<'master, const SLOTS: usize, const MTU: usize> {
     master: &'master mut EthercatMaster<SLOTS, MTU>,
     report: CycleReport,
+    descriptor_attempts: usize,
     generation: u16,
     deadline_ns: u64,
 }
@@ -262,7 +263,8 @@ impl<'master, const SLOTS: usize, const MTU: usize> DmaReceiveCycle<'master, SLO
     /// Return whether another DMA RX descriptor may be consumed under the
     /// configured frame, byte, and time budgets.
     pub fn can_consume(&self, now_ns: u64) -> bool {
-        self.report.received_frames < self.master.config.rx_budget_frames
+        !self.report.budget_exhausted
+            && self.descriptor_attempts < self.master.config.rx_budget_frames
             && self.report.received_bytes < self.master.config.rx_budget_bytes
             && now_ns < self.deadline_ns
     }
@@ -278,6 +280,8 @@ impl<'master, const SLOTS: usize, const MTU: usize> DmaReceiveCycle<'master, SLO
             self.report.budget_exhausted = true;
             return;
         }
+        // Invalid lengths still consume descriptor work, even on a frozen clock.
+        self.descriptor_attempts += 1;
         if frame.is_empty() || frame.len() > MAX_ETHERNET_FRAME_LEN {
             self.master.record_corrupt_frame(
                 self.report.cycle,
@@ -307,6 +311,8 @@ impl<'master, const SLOTS: usize, const MTU: usize> DmaReceiveCycle<'master, SLO
     /// Close the receive cycle, emit budget/timeout diagnostics, and release
     /// completed/rejected RX index entries for the next generation.
     pub fn finish(mut self, now_ns: u64) -> CycleReport {
+        self.report.budget_exhausted |=
+            self.descriptor_attempts >= self.master.config.rx_budget_frames;
         self.master.expire_rx_entries(now_ns, &mut self.report);
         self.master
             .finish_receive_report(&mut self.report, now_ns, self.deadline_ns);
@@ -643,6 +649,7 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
         DmaReceiveCycle {
             master: self,
             report,
+            descriptor_attempts: 0,
             generation,
             deadline_ns,
         }

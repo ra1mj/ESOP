@@ -1263,12 +1263,7 @@ fn quality_from_domain_health(
         platform_ready: other.platform_ready,
         coe_ready: other.coe_ready,
         topology_valid: other.topology_valid,
-        distributed_clock_locked: !report.link_down
-            && dc.sync_count() != 0
-            && dc.last_sync_cycle() == report.cycle
-            && dc.last_error().is_none()
-            && dc.pending_generation().is_none()
-            && dc.is_locked(),
+        distributed_clock_locked: !report.link_down && dc.is_locked_for_cycle(report.cycle),
         drive_ready: other.drive_ready,
         domain_valid,
         wkc_valid: rx_valid && domain_valid,
