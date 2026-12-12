@@ -51,6 +51,47 @@ EEPROM 地址/读取命令寄存器。这些操作会影响其他主站的寻址
 退出码：成功 `0`，参数错误 `2`，探测/端口/输出错误 `1`。探测结果始终保留
 `hardware_qualified: false`，身份读取成功不能证明完整互操作或可运动。
 
+## 离线核对产品与探测清单
+
+已有 `product.json` 和它引用的厂家 ESI 后，可以在开发机上核对探测结果。
+`check-probe` 只读取本地文件，在内存中执行与生成配置相同的校验。它不会打开网卡、
+写回配置、发布生成产物或发出运动命令。
+
+先用上面保存的仿真清单走通流程。
+
+```bash
+cargo run --locked -q -p esop-cfggen -- check-probe \
+  --input config/examples/sim-dual-axis/product.json \
+  --probe build/sim-probe.json --backend sim
+```
+
+应看到三站匹配，`differences` 为空。位置 2 的 IO 没有绑定序列号，所以
+`unbound_serial_positions` 为 `[2]`。核对实机时，改用自己的产品路径和 `raw` 来源。
+
+```bash
+cargo run --locked -q -p esop-cfggen -- check-probe \
+  --input path/to/your/product.json \
+  --probe build/motor-probe.json --backend raw > build/motor-check.json
+```
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 可比较的字段均匹配。仍应检查未绑定序列号的位置，同型号设备可能互换 |
+| `1` | 存在差异。按 `differences` 中的物理位置、名称、字段、比较规则、期望值与实测值逐项核查 |
+| `2` | 参数、来源、清单结构、产品、ESI 或读写错误。查看 stderr，不使用重定向文件作成功证据 |
+
+比对覆盖站数、位置、探测分配的站地址、SII 厂商/产品/修订号和绑定的序列号。
+序列号缺省或为零时遵循运行时的通配规则。ESC 的 FMMU 和 SM 数量须覆盖 ESI 描述，
+且不超过主站寄存器读取容量。要求 DC 的站须支持 DC 并实际读到 System Time。
+邮箱核对使用从站视角的地址与容量，主站发送对应从站接收。CoE 产品还须有 CoE 协议位，
+无邮箱产品则要求整个标准邮箱描述符为零。
+
+报告 `esop.probe-comparison.v1` 保留产品配置摘要、探测文件原始字节的 SHA-256、
+来源和接口。来源核对用于防止误选仿真文件，摘要用于追溯，均不能证明文件真实性或时效。
+仅接受最大 256 KiB、最多 32 站的 `esop.hardware-probe.v1` 清单。
+`matched: true` 只表示上述静态字段匹配。AL/DL 健康、Requesting ID、PDO 映射、
+实际 DC 同步精度及受控停机仍须单独验证，报告始终保留 `hardware_qualified: false`。
+
 ## 到场后需要的资料与适配顺序
 
 准备驱动器和电机的完整型号、固件版本、厂家 ESI XML、EtherCAT/CiA 402 手册，
