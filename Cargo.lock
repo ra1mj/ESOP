@@ -671,6 +671,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "esop-capture"
+version = "0.1.0"
+dependencies = [
+ "esop-ethercat-core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "esop-cfggen"
 version = "0.1.0"
 dependencies = [
@@ -733,6 +743,7 @@ dependencies = [
 name = "esop-ethercat-linux-port"
 version = "0.1.0"
 dependencies = [
+ "esop-capture",
  "esop-ethercat-core",
  "esop-ethercat-sim",
  "esop-lifecycle-guard",
@@ -779,6 +790,7 @@ dependencies = [
 name = "esop-master"
 version = "0.1.0"
 dependencies = [
+ "esop-capture",
  "esop-ethercat-core",
  "esop-ethercat-linux-port",
  "esop-ethercat-sim",
@@ -790,7 +802,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

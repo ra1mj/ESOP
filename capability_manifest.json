@@ -718,7 +718,7 @@
       "status": "implemented",
       "scope": "Bounded classic PCAP and product/time/scenario/direction sidecar, strict byte/time TX matching, timestamped RX delivery and full streaming evidence across capture-prefix overflow",
       "evidence": [
-        "crates/esop-ethercat-linux-port/examples/support/capture.rs",
+        "crates/esop-capture/src/lib.rs",
         "crates/esop-ethercat-linux-port/examples/support/evidence.rs",
         "scripts/import-performance-measurements.py"
       ],

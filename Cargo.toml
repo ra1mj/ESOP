@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/esop-ethercat-core",
+    "crates/esop-capture",
     "crates/esop-ethercat-linux-port",
     "crates/esop-ethercat-sim",
     "crates/esop-lifecycle-guard",

@@ -1,6 +1,7 @@
 //! Build-bound Linux EtherCAT software master executable (`esop-master`).
 mod activation;
-mod capture;
+mod diagnostics;
+use esop_capture as capture;
 
 #[global_allocator]
 static ALLOCATOR: activation::CountingAllocator = activation::CountingAllocator;
@@ -10,7 +11,8 @@ use esop_ethercat_core::{EthercatPort, LinkState, RxPoll, wire::MAX_ETHERNET_FRA
 use esop_ethercat_sim::{SlaveConfig, SlaveKind, VirtualBus, fixtures};
 use esop_lifecycle_guard::{LifecycleState, MotionPermit};
 use esop_master_runtime::{
-    CycleInputs, MasterRuntimeConfig, MasterShutdownStatus, MasterStartup, MasterStartupConfig,
+    CycleInputs, MasterDcSyncWindow, MasterRuntimeConfig, MasterShutdownStatus, MasterStartup,
+    MasterStartupConfig,
 };
 use esop_procbuf::ProcBuf;
 use esop_product_config::{ProductSlaveKind, StaticProductConfig};
@@ -72,8 +74,11 @@ const USAGE: &str = "Usage: esop-master [OPTIONS]
   --max-cycles N                         Optional safety bound for --continuous runs
   --inhibit-motion                       Keep motion unpermitted (raw is always inhibited)
   --shutdown-timeout-ms MS               Verified-stop shutdown timeout in ms (default: 50)
+  --dc-window-ns N                       Require BRD 0x092c within 1..=2147483647 ns
+  --sim-wkc-fault-at N                   Zero first process WKC sent in cycle N (finite sim)
+  --capture-limit N                      Limit finite capture to N frames (0 disables, max 500000)
   --pcap PATH --sidecar PATH             PCAP + JSON sidecar (required for replay; optional record)
-  --output-dir PATH                      Write summary.json, allocations.json, and optional capture
+  --output-dir PATH                      Write summary, diagnostics, allocations and optional capture
   --help, -h                             Show this help";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,10 +104,14 @@ enum RunLength {
 struct CliArgs {
     product: ProductChoice,
     backend: BackendChoice,
+    #[cfg(target_os = "linux")]
     iface: Option<String>,
     run_length: RunLength,
     inhibit_motion: bool,
     shutdown_timeout_ms: u64,
+    dc_window_ns: Option<u32>,
+    sim_wkc_fault_at: Option<u64>,
+    capture_limit: Option<usize>,
     pcap: Option<PathBuf>,
     sidecar: Option<PathBuf>,
     output_dir: Option<PathBuf>,
@@ -127,11 +136,18 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
     let mut max_cycles = None;
     let mut inhibit_motion = false;
     let mut shutdown_timeout_ms = 50u64;
+    let mut dc_window_ns = None;
+    let mut sim_wkc_fault_at = None;
+    let mut capture_limit = None;
     let mut pcap = None;
     let mut sidecar = None;
     let mut output_dir = None;
 
+    let mut seen = std::collections::BTreeSet::new();
     while let Some(arg) = iter.next() {
+        if !seen.insert(arg.clone()) {
+            return Err(format!("duplicate option {arg}"));
+        }
         match arg.as_str() {
             "--help" | "-h" => return Ok(ParseOutcome::Help),
             "--continuous" => continuous = true,
@@ -181,6 +197,36 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
                     return Err("--shutdown-timeout-ms must be in 1..=60000".into());
                 }
             }
+            "--dc-window-ns" => {
+                let n = iter
+                    .next()
+                    .ok_or("missing --dc-window-ns")?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --dc-window-ns")?;
+                if !(1..=0x7fff_ffff).contains(&n) {
+                    return Err("--dc-window-ns must be in 1..=2147483647".into());
+                }
+                dc_window_ns = Some(n);
+            }
+            "--sim-wkc-fault-at" => {
+                sim_wkc_fault_at = Some(
+                    iter.next()
+                        .ok_or("missing --sim-wkc-fault-at")?
+                        .parse()
+                        .map_err(|_| "invalid --sim-wkc-fault-at")?,
+                );
+            }
+            "--capture-limit" => {
+                let n = iter
+                    .next()
+                    .ok_or("missing --capture-limit")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --capture-limit")?;
+                if n > capture::MAX_CAPTURE_RECORDS {
+                    return Err("--capture-limit must be in 0..=500000".into());
+                }
+                capture_limit = Some(n);
+            }
             "--pcap" => {
                 pcap = Some(PathBuf::from(
                     iter.next().ok_or("missing value for --pcap")?,
@@ -229,6 +275,7 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
             {
                 return Err("--backend raw requires Linux".into());
             }
+            #[cfg(target_os = "linux")]
             if iface.is_none() {
                 return Err("--backend raw requires --iface NAME".into());
             }
@@ -251,13 +298,61 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
         return Err("--pcap and --sidecar must be supplied together".into());
     }
 
+    if pcap.is_some() && pcap == sidecar {
+        return Err("--pcap and --sidecar require different paths".into());
+    }
+    if let Some(at) = sim_wkc_fault_at
+        && (backend != BackendChoice::Sim
+            || !matches!(run_length, RunLength::Finite(n) if at > 0 && at < n))
+    {
+        return Err("--sim-wkc-fault-at requires finite sim and 1 <= N < cycles".into());
+    }
+    if capture_limit.is_some()
+        && (backend == BackendChoice::Replay
+            || (output_dir.is_none() && pcap.is_none())
+            || (capture_limit == Some(0) && pcap.is_some()))
+    {
+        return Err(
+            "--capture-limit requires a recording destination, 0 requires --output-dir only".into(),
+        );
+    }
+    if matches!(run_length, RunLength::Continuous { .. })
+        && (pcap.is_some() || capture_limit.is_some())
+    {
+        return Err("capture requires a finite --cycles N".into());
+    }
+    let mut paths: Vec<_> = pcap.iter().chain(&sidecar).cloned().collect();
+    if let Some(dir) = &output_dir {
+        for name in ["summary.json", "diagnostics.json", "allocations.json"] {
+            paths.push(dir.join(name));
+        }
+        if pcap.is_none() && capture_limit != Some(0) && matches!(run_length, RunLength::Finite(_))
+        {
+            paths.extend([dir.join("trace.pcap"), dir.join("trace.json")]);
+        }
+    }
+    for (i, path) in paths.iter().enumerate() {
+        for other in &paths[..i] {
+            if capture::same_path(path, other).map_err(|e| format!("check file paths: {e}"))? {
+                return Err(format!(
+                    "conflicting capture/report paths: {} and {}",
+                    path.display(),
+                    other.display()
+                ));
+            }
+        }
+    }
     Ok(ParseOutcome::Run(CliArgs {
         product,
         backend,
+        #[cfg(target_os = "linux")]
         iface,
         run_length,
         inhibit_motion,
         shutdown_timeout_ms,
+        dc_window_ns,
+        sim_wkc_fault_at,
+        capture_limit,
         pcap,
         sidecar,
         output_dir,
@@ -285,6 +380,7 @@ impl std::fmt::Display for PortBackendError {
 
 trait SimBusModel: EthercatPort<Error = esop_ethercat_sim::SimError> {
     fn advance_to_ns(&mut self, now_ns: u64) -> Result<(), esop_ethercat_sim::SimError>;
+    fn inject_wkc(&mut self) -> Result<(), esop_ethercat_sim::SimError>;
     fn into_trace(self: Box<Self>) -> Option<CaptureTrace>;
 }
 
@@ -293,13 +389,24 @@ impl<const SLAVES: usize> SimBusModel for RecordingPort<VirtualBus<SLAVES>> {
         self.port.advance_to(now_ns)
     }
 
+    fn inject_wkc(&mut self) -> Result<(), esop_ethercat_sim::SimError> {
+        self.port
+            .inject(esop_ethercat_sim::Fault::WorkingCounterNextResponse {
+                datagram: 0,
+                value: 0,
+            })
+    }
+
     fn into_trace(self: Box<Self>) -> Option<CaptureTrace> {
         self.trace
     }
 }
 
 enum RuntimePort {
-    Sim(Box<dyn SimBusModel>),
+    Sim {
+        bus: Box<dyn SimBusModel>,
+        pending_wkc_fault: bool,
+    },
     Replay(Box<ReplayPort>),
     #[cfg(target_os = "linux")]
     Raw(Box<RecordingPort<esop_ethercat_linux_port::LinuxRawPort>>),
@@ -308,7 +415,7 @@ enum RuntimePort {
 impl RuntimePort {
     fn advance_to(&mut self, now_ns: u64) -> Result<(), PortBackendError> {
         match self {
-            Self::Sim(p) => p.advance_to_ns(now_ns).map_err(PortBackendError::Sim),
+            Self::Sim { bus: p, .. } => p.advance_to_ns(now_ns).map_err(PortBackendError::Sim),
             Self::Replay(p) => p.advance_to(now_ns).map_err(PortBackendError::Replay),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => {
@@ -334,20 +441,27 @@ impl RuntimePort {
         match self {
             #[cfg(target_os = "linux")]
             Self::Raw(_) => false,
-            Self::Sim(_) | Self::Replay(_) => true,
+            Self::Sim { .. } | Self::Replay(_) => true,
         }
     }
 
-    fn finish(self) -> Result<Option<CaptureTrace>, String> {
-        match self {
-            Self::Sim(p) => Ok(p.into_trace()),
-            Self::Replay(p) => {
-                p.finish()
-                    .map_err(|e| format!("replay incomplete: {e:?}"))?;
-                Ok(None)
+    fn verify(&self) -> Result<(), String> {
+        if let Self::Replay(p) = self {
+            if let Some(error) = p.first_error() {
+                return Err(format!("replay mismatch: {error:?}"));
             }
+            p.finish()
+                .map_err(|e| format!("replay incomplete: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    fn into_trace(self) -> Option<CaptureTrace> {
+        match self {
+            Self::Sim { bus, .. } => bus.into_trace(),
+            Self::Replay(_) => None,
             #[cfg(target_os = "linux")]
-            Self::Raw(p) => Ok(p.trace),
+            Self::Raw(p) => p.trace,
         }
     }
 }
@@ -357,7 +471,7 @@ impl EthercatPort for RuntimePort {
 
     fn link_state(&self) -> LinkState {
         match self {
-            Self::Sim(p) => p.link_state(),
+            Self::Sim { bus: p, .. } => p.link_state(),
             Self::Replay(p) => p.link_state(),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => p.link_state(),
@@ -366,7 +480,7 @@ impl EthercatPort for RuntimePort {
 
     fn now_ns(&self) -> u64 {
         match self {
-            Self::Sim(p) => p.now_ns(),
+            Self::Sim { bus: p, .. } => p.now_ns(),
             Self::Replay(p) => p.now_ns(),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => p.now_ns(),
@@ -375,7 +489,17 @@ impl EthercatPort for RuntimePort {
 
     fn tx_submit(&mut self, frame: &[u8]) -> Result<(), Self::Error> {
         match self {
-            Self::Sim(p) => p.tx_submit(frame).map_err(PortBackendError::Sim),
+            Self::Sim {
+                bus,
+                pending_wkc_fault,
+            } => {
+                // Target only a process datagram, never the DC/control frame.
+                if *pending_wkc_fault && matches!(frame.get(16), Some(10..=12)) {
+                    bus.inject_wkc().map_err(PortBackendError::Sim)?;
+                    *pending_wkc_fault = false;
+                }
+                bus.tx_submit(frame).map_err(PortBackendError::Sim)
+            }
             Self::Replay(p) => p.tx_submit(frame).map_err(PortBackendError::Replay),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => p.tx_submit(frame).map_err(PortBackendError::Raw),
@@ -387,7 +511,7 @@ impl EthercatPort for RuntimePort {
         destination: &mut [u8; MAX_ETHERNET_FRAME_LEN],
     ) -> Result<RxPoll, Self::Error> {
         match self {
-            Self::Sim(p) => p.rx_poll(destination).map_err(PortBackendError::Sim),
+            Self::Sim { bus: p, .. } => p.rx_poll(destination).map_err(PortBackendError::Sim),
             Self::Replay(p) => p.rx_poll(destination).map_err(PortBackendError::Replay),
             #[cfg(target_os = "linux")]
             Self::Raw(p) => p.rx_poll(destination).map_err(PortBackendError::Raw),
@@ -413,6 +537,8 @@ struct MasterRunSummary {
     final_lifecycle_state: u8,
     shutdown_settled: bool,
     post_activation_zero_allocations: bool,
+    capture_records: usize,
+    capture_lost_records: u64,
     hardware_qualified: bool,
 }
 
@@ -450,26 +576,42 @@ fn open_port<const SLAVES: usize, const DOMAINS: usize, const AXES: usize>(
     product: &StaticProductConfig<'static, SLAVES, DOMAINS, AXES>,
     cli: &CliArgs,
 ) -> Result<RuntimePort, String> {
-    let record_requested = cli.pcap.is_some() || cli.output_dir.is_some();
+    let record_requested =
+        (cli.pcap.is_some() || cli.output_dir.is_some()) && cli.capture_limit != Some(0);
     let binding_cycles = match cli.run_length {
         RunLength::Finite(n) => n,
         RunLength::Continuous { max_cycles } => max_cycles.unwrap_or(1),
     };
+    let cap = cli.capture_limit.unwrap_or_else(|| {
+        usize::try_from(binding_cycles)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(8)
+            .saturating_add(SLAVES * 4096 + 8_192)
+            .min(capture::MAX_CAPTURE_RECORDS)
+    });
+    // Retain v1 binding for default captures. The window changes wire traffic
+    // and its threshold changes lifecycle decisions even on identical bytes.
+    let scenario = match cli.dc_window_ns {
+        Some(ns) => format!("esop-master:dc-window-ns={ns}"),
+        None => "esop-master".into(),
+    };
     let binding = CaptureBinding::new(
         hex(&product.metadata.config_sha256),
-        "esop-master".into(),
+        scenario,
         product.metadata.base_period_ns,
         binding_cycles,
     );
     match cli.backend {
         BackendChoice::Sim => {
             let trace = if record_requested && matches!(cli.run_length, RunLength::Finite(_)) {
-                let cap = (binding_cycles as usize * 8 + SLAVES * 4096 + 8_192).min(500_000);
                 Some(CaptureTrace::new(binding, cap).map_err(|e| format!("capture init: {e}"))?)
             } else {
                 None
             };
-            Ok(RuntimePort::Sim(build_sim_bus_for_product(product, trace)?))
+            Ok(RuntimePort::Sim {
+                bus: build_sim_bus_for_product(product, trace)?,
+                pending_wkc_fault: false,
+            })
         }
         BackendChoice::Replay => {
             let pcap = cli.pcap.as_deref().ok_or("missing --pcap")?;
@@ -491,7 +633,6 @@ fn open_port<const SLAVES: usize, const DOMAINS: usize, const AXES: usize>(
                 if record_requested && matches!(cli.run_length, RunLength::Finite(_)) {
                     let mut raw_binding = binding;
                     raw_binding.clock_origin_ns = recording.now_ns();
-                    let cap = (binding_cycles as usize * 8 + SLAVES * 4096 + 8_192).min(500_000);
                     recording.trace = Some(
                         CaptureTrace::new(raw_binding, cap)
                             .map_err(|e| format!("capture init: {e:?}"))?,
@@ -507,6 +648,12 @@ fn open_port<const SLAVES: usize, const DOMAINS: usize, const AXES: usize>(
     }
 }
 
+fn cycle_target(origin: u64, period: u64, tick: u64) -> Result<u64, String> {
+    tick.checked_mul(period)
+        .and_then(|elapsed| origin.checked_add(elapsed))
+        .ok_or_else(|| "cycle target exceeds the nanosecond time range".into())
+}
+
 fn run_product<
     const SLAVES: usize,
     const DOMAINS: usize,
@@ -518,6 +665,17 @@ fn run_product<
     cli: &CliArgs,
 ) -> Result<(), String> {
     const BOOT_ID: u64 = 0xe501_2026;
+    if let RunLength::Finite(n)
+    | RunLength::Continuous {
+        max_cycles: Some(n),
+    } = cli.run_length
+        && n.checked_add(2)
+            .and_then(|ticks| ticks.checked_mul(product.metadata.base_period_ns))
+            .and_then(|duration| duration.checked_add(cli.shutdown_timeout_ms * 1_000_000))
+            .is_none()
+    {
+        return Err("requested run exceeds the nanosecond time range".into());
+    }
     let mut port = open_port(product, cli)?;
     let procbuf = ProcBuf::<AXES, IO, DOMAINS, EVENTS>::new(product.metadata.robot_id, BOOT_ID);
 
@@ -533,7 +691,10 @@ fn run_product<
         product,
         BOOT_ID,
         start_now,
-        MasterStartupConfig::new(),
+        MasterStartupConfig {
+            dc_sync_window: cli.dc_window_ns.map(MasterDcSyncWindow::new),
+            ..MasterStartupConfig::new()
+        },
     )
     .map_err(|e| format!("master startup init: {e:?}"))?;
 
@@ -541,6 +702,8 @@ fn run_product<
         .run_until_ready(&mut port, 120_000, |p, dt| p.advance_by(dt))
         .map_err(|e| format!("master startup failed: {e:?}"))?;
 
+    let mut diagnostics =
+        diagnostics::RunDiagnostics::new(&product.domains, product.metadata.deadline_ns);
     let mut ready = startup
         .finish::<8, 1024, IO, EVENTS, 512, 16>(&procbuf)
         .map_err(|e| format!("product activation failed: {e:?}"))?;
@@ -549,7 +712,7 @@ fn run_product<
         .map_err(|e| format!("domain storage build failed: {e:?}"))?;
 
     let period = product.metadata.base_period_ns;
-    let origin = port.now_ns() + period;
+    let origin = cycle_target(port.now_ns(), period, 1)?;
     port.advance_to(origin)
         .map_err(|e| format!("advance to origin: {e:?}"))?;
 
@@ -572,117 +735,176 @@ fn run_product<
         (1u32 << AXES) - 1
     };
 
+    let backend = match cli.backend {
+        BackendChoice::Sim => "sim",
+        BackendChoice::Replay => "replay",
+        BackendChoice::Raw => "raw",
+    };
     activation::reset();
     let mut armed = false;
     let mut executed_cycles = 0u64;
     let mut active_cycles = 0u64;
     let mut shutdown_cycles = 0u64;
 
-    loop {
-        if STOP_REQUESTED.load(Ordering::Relaxed) {
-            break;
-        }
-        match cli.run_length {
-            RunLength::Finite(limit) if executed_cycles >= limit => break,
-            RunLength::Continuous {
-                max_cycles: Some(limit),
-            } if executed_cycles >= limit => break,
-            _ => {}
+    let cyclic = (|| -> Result<(), String> {
+        loop {
+            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
+            match cli.run_length {
+                RunLength::Finite(limit) if executed_cycles >= limit => break,
+                RunLength::Continuous {
+                    max_cycles: Some(limit),
+                } if executed_cycles >= limit => break,
+                _ => {}
+            }
+
+            executed_cycles += 1;
+            let target_now = cycle_target(origin, period, executed_cycles)?;
+            port.advance_to(target_now)
+                .map_err(|e| format!("cycle {executed_cycles} clock advance: {e:?}"))?;
+            let now = port.now_ns();
+            if cli.sim_wkc_fault_at == Some(executed_cycles)
+                && let RuntimePort::Sim {
+                    pending_wkc_fault, ..
+                } = &mut port
+            {
+                *pending_wkc_fault = true;
+            }
+
+            {
+                let _activated = activation::enter();
+                if motion_allowed && !armed && runtime.snapshot().gates_ready {
+                    runtime
+                        .request_motion_permit(
+                            MotionPermit {
+                                boot_id: BOOT_ID,
+                                source_id: 1,
+                                permit_epoch: 1,
+                                sequence: 1,
+                                expires_at_ns: now.saturating_add(3_600_000_000_000),
+                                axis_mask,
+                                authority: 1,
+                                reserved: [0; 3],
+                                policy_version: product.metadata.policy_version,
+                            },
+                            now,
+                        )
+                        .map_err(|e| format!("motion permit rejected: {e:?}"))?;
+                    armed = true;
+                }
+
+                let mut inputs = if motion_allowed {
+                    let step_pos = ((executed_cycles % 100) as i32) * 5;
+                    let targets = core::array::from_fn(|axis| {
+                        let sign = if axis % 2 == 0 { 1 } else { -1 };
+                        Some(Cia402Target::Position(sign * step_pos))
+                    });
+                    CycleInputs::nominal(targets, true)
+                } else {
+                    CycleInputs::inhibited()
+                };
+
+                inputs.deadline_met = now.saturating_sub(target_now) < product.metadata.deadline_ns;
+                let outcome = runtime.run_cycle(&mut port, now, inputs);
+                diagnostics.drain(&mut runtime);
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        drop(_activated);
+                        return Err(format!("cycle {executed_cycles} failed: {e:?}"));
+                    }
+                };
+                diagnostics.observe(&runtime, &outcome);
+                if runtime.guard().state() == LifecycleState::Active {
+                    active_cycles += 1;
+                }
+                diagnostics.finish_cycle(target_now, now, port.now_ns());
+            }
+            if matches!(
+                port,
+                RuntimePort::Sim {
+                    pending_wkc_fault: true,
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "no process frame in requested fault cycle {executed_cycles}"
+                ));
+            }
         }
 
-        executed_cycles += 1;
-        let target_now = origin + executed_cycles * period;
-        port.advance_to(target_now)
-            .map_err(|e| format!("cycle {executed_cycles} clock advance: {e:?}"))?;
-        let now = port.now_ns();
+        Ok(())
+    })();
 
+    // Once bound, attempt a bounded stop even on a failed cycle. Keep the
+    // original error and never equate a failed transport with a verified stop.
+    let shutdown = (|| -> Result<(), String> {
+        let shutdown_budget_ns = cli.shutdown_timeout_ms * 1_000_000;
+        let shutdown_start_ns = port.now_ns();
         {
             let _activated = activation::enter();
-            if motion_allowed && !armed && runtime.snapshot().gates_ready {
-                runtime
-                    .request_motion_permit(
-                        MotionPermit {
-                            boot_id: BOOT_ID,
-                            source_id: 1,
-                            permit_epoch: 1,
-                            sequence: 1,
-                            expires_at_ns: now.saturating_add(3_600_000_000_000),
-                            axis_mask,
-                            authority: 1,
-                            reserved: [0; 3],
-                            policy_version: product.metadata.policy_version,
-                        },
-                        now,
-                    )
-                    .map_err(|e| format!("motion permit rejected: {e:?}"))?;
-                armed = true;
-            }
-
-            let inputs = if motion_allowed {
-                let step_pos = ((executed_cycles % 100) as i32) * 5;
-                let targets = core::array::from_fn(|axis| {
-                    let sign = if axis % 2 == 0 { 1 } else { -1 };
-                    Some(Cia402Target::Position(sign * step_pos))
-                });
-                CycleInputs::nominal(targets, true)
-            } else {
-                CycleInputs::inhibited()
-            };
-
             runtime
-                .run_cycle(&mut port, now, inputs)
-                .map_err(|e| format!("cycle {executed_cycles} failed: {e:?}"))?;
+                .begin_shutdown(
+                    shutdown_start_ns,
+                    shutdown_start_ns.saturating_add(shutdown_budget_ns),
+                )
+                .map_err(|e| format!("begin shutdown failed: {e:?}"))?;
+        }
 
-            if runtime.snapshot().lifecycle_state == LifecycleState::Active {
-                active_cycles += 1;
+        let max_shutdown_steps = (shutdown_budget_ns / period.max(1)).max(4) + 4;
+        let mut settled = false;
+        for _ in 0..max_shutdown_steps {
+            shutdown_cycles += 1;
+            let next_tick = executed_cycles + shutdown_cycles;
+            let target_now = cycle_target(origin, period, next_tick)?;
+            port.advance_to(target_now)
+                .map_err(|e| format!("shutdown clock advance: {e:?}"))?;
+            let now = port.now_ns();
+            let status = {
+                let _activated = activation::enter();
+                let result = runtime.step_shutdown(&mut port, now);
+                diagnostics.drain(&mut runtime);
+                result
             }
-            while runtime.pop_procbuf_event().is_some() {}
-            while runtime.pop_emergency().is_some() {}
-            while runtime.pop_monitor_event().is_some() {}
+            .map_err(|e| format!("bounded shutdown failed: {e:?}"))?;
+            if status == MasterShutdownStatus::Settled {
+                settled = true;
+                break;
+            }
         }
-    }
+        if !settled {
+            return Err("bounded shutdown did not settle within step budget".into());
+        }
 
-    // Bounded verified-stop shutdown outside active motion command authority.
-    let shutdown_budget_ns = cli.shutdown_timeout_ms * 1_000_000;
-    let shutdown_start_ns = port.now_ns();
-    {
-        let _activated = activation::enter();
-        runtime
-            .begin_shutdown(
-                shutdown_start_ns,
-                shutdown_start_ns.saturating_add(shutdown_budget_ns),
+        Ok(())
+    })();
+    let result = match (cyclic, shutdown) {
+        (Ok(()), Ok(())) => port.verify(),
+        (Err(first), Err(stop)) => Err(format!("{first}; shutdown: {stop}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    };
+
+    if let Some(dir) = &cli.output_dir {
+        let report = diagnostics.export(
+            &runtime,
+            port.now_ns(),
+            backend,
+            result.as_ref().err().map(String::as_str),
+        );
+        if let Err(err) = fs::create_dir_all(dir).and_then(|_| {
+            fs::write(
+                dir.join("diagnostics.json"),
+                serde_json::to_vec_pretty(&report)?,
             )
-            .map_err(|e| format!("begin shutdown failed: {e:?}"))?;
-    }
-
-    let max_shutdown_steps = (shutdown_budget_ns / period.max(1)).max(4) + 4;
-    let mut settled = false;
-    for _ in 0..max_shutdown_steps {
-        shutdown_cycles += 1;
-        let next_tick = executed_cycles + shutdown_cycles;
-        let target_now = origin + next_tick * period;
-        port.advance_to(target_now)
-            .map_err(|e| format!("shutdown clock advance: {e:?}"))?;
-        let now = port.now_ns();
-        let status = {
-            let _activated = activation::enter();
-            let s = runtime
-                .step_shutdown(&mut port, now)
-                .map_err(|e| format!("bounded shutdown failed: {e:?}"))?;
-            while runtime.pop_procbuf_event().is_some() {}
-            while runtime.pop_emergency().is_some() {}
-            while runtime.pop_monitor_event().is_some() {}
-            s
-        };
-        if status == MasterShutdownStatus::Settled {
-            settled = true;
-            break;
+        }) {
+            return Err(match result {
+                Ok(()) => format!("write diagnostics.json: {err}"),
+                Err(original) => format!("{original}; write diagnostics.json: {err}"),
+            });
         }
     }
-    if !settled {
-        return Err("bounded shutdown did not settle within step budget".into());
-    }
-
+    result?;
     let allocs = activation::counts();
     if !allocs.is_zero() {
         return Err(format!(
@@ -691,7 +913,18 @@ fn run_product<
     }
 
     let final_snap = runtime.snapshot();
-    let trace = port.finish()?;
+    let mut trace = port.into_trace().filter(|_| executed_cycles > 0);
+    if let Some(captured) = trace.as_mut() {
+        captured
+            .set_cycles(executed_cycles)
+            .map_err(|e| format!("capture cycle binding: {e}"))?;
+        if captured.lost_records() != 0 {
+            eprintln!(
+                "esop-master: capture incomplete: {} records lost, exact replay unavailable",
+                captured.lost_records()
+            );
+        }
+    }
 
     if let (Some(pcap_path), Some(sidecar_path), Some(captured)) =
         (cli.pcap.as_deref(), cli.sidecar.as_deref(), trace.as_ref())
@@ -716,11 +949,7 @@ fn run_product<
         schema_version: "esop.master-run.v1",
         product_name: product.metadata.product_name,
         config_sha256: hex(&product.metadata.config_sha256),
-        backend: match cli.backend {
-            BackendChoice::Sim => "sim",
-            BackendChoice::Replay => "replay",
-            BackendChoice::Raw => "raw",
-        },
+        backend,
         period_ns: period,
         slave_count: SLAVES,
         domain_count: DOMAINS,
@@ -731,18 +960,15 @@ fn run_product<
         active_cycles,
         motion_inhibited: !motion_allowed,
         final_lifecycle_state: final_snap.lifecycle_state as u8,
-        shutdown_settled: settled,
+        shutdown_settled: true,
+        capture_records: trace.as_ref().map_or(0, |t| t.frames().len()),
+        capture_lost_records: trace.as_ref().map_or(0, CaptureTrace::lost_records),
         post_activation_zero_allocations: true,
         hardware_qualified: false,
     };
 
     if let Some(dir) = cli.output_dir.as_deref() {
         fs::create_dir_all(dir).map_err(|e| format!("create output dir: {e}"))?;
-        fs::write(
-            dir.join("summary.json"),
-            serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("write summary.json: {e}"))?;
         fs::write(
             dir.join("allocations.json"),
             serde_json::to_vec_pretty(&allocs).map_err(|e| e.to_string())?,
@@ -755,6 +981,11 @@ fn run_product<
                 .write(&dir.join("trace.pcap"), &dir.join("trace.json"))
                 .map_err(|e| format!("write output capture: {e:?}"))?;
         }
+        fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("write summary.json: {e}"))?;
     }
 
     println!(

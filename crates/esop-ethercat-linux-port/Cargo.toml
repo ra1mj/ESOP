@@ -13,6 +13,7 @@ esop-ethercat-core = { path = "../esop-ethercat-core" }
 libc = "0.2.189"
 
 [dev-dependencies]
+esop-capture = { path = "../esop-capture" }
 esop-ethercat-sim = { path = "../esop-ethercat-sim" }
 esop-lifecycle-guard = { path = "../esop-lifecycle-guard", features = ["cia402", "ethercat", "procbuf"] }
 esop-master-runtime = { path = "../esop-master-runtime" }
