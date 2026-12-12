@@ -99,9 +99,16 @@ no-std:
 	$(CARGO) check -p esop-master-runtime --target $(RUST_TARGET)
 	$(CARGO) check -p esop-ethercat-sim --target $(RUST_TARGET)
 
-# GCC checks the C syntax and ABI declarations without requiring a BPF target.
+# Darwin's default Mach-O target rejects ELF section names such as .maps.
+# Syntax-only checks do not require the LLVM BPF code generator.
+ifeq ($(shell uname -s),Darwin)
+BPF_SYNTAX_CC ?= clang -target bpf
+else
+BPF_SYNTAX_CC ?= gcc
+endif
+
 bpf-syntax:
-	gcc -std=gnu11 -Wall -Wextra -Werror -fsyntax-only -Ibpf bpf/esop_runtime.bpf.c
+	$(BPF_SYNTAX_CC) -std=gnu11 -Wall -Wextra -Werror -fsyntax-only -Ibpf bpf/esop_runtime.bpf.c
 
 # Requires clang, bpftool, kernel BTF, and a Linux kernel with BPF support.
 bpf:
