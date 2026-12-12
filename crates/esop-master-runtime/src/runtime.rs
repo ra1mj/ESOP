@@ -4,13 +4,13 @@
 
 use crate::startup::{MasterDomainStorage, MasterReady};
 use crate::{
-    DEFAULT_EMERGENCY_EVENTS, DEFAULT_RECOVERY_EVENTS, DEFAULT_REGISTER_DATAGRAM_INDEX,
-    build_cyclic_dc, select_control_pool,
+    DC_IMAGE_LEN, DEFAULT_EMERGENCY_EVENTS, DEFAULT_RECOVERY_EVENTS,
+    DEFAULT_REGISTER_DATAGRAM_INDEX, build_cyclic_dc, configure_dc_window, select_control_pool,
 };
 use esop_ethercat_core::wire::MAX_ETHERNET_FRAME_LEN;
 use esop_ethercat_core::{
-    CoeEmergencyEvent, ControlError, ControlRequestPool, DcCyclicSync, DomainQuality,
-    EscRegisterRequestController, EscRegisterRequestError, EscRegisterRequestHandle,
+    CoeEmergencyEvent, ControlError, ControlRequestPool, DcCyclicError, DcCyclicSync,
+    DomainQuality, EscRegisterRequestController, EscRegisterRequestError, EscRegisterRequestHandle,
     EscRegisterRequestStatus, EthercatMaster, EthercatPort, EthercatState,
     ExplicitRecoveryDiagnosticEvent, ExplicitRecoveryDiagnostics, ExplicitRecoveryKind,
     ExplicitRecoveryResult, ExplicitRecoveryStatus, FramePlan, MAX_ESC_FMMUS,
@@ -127,6 +127,7 @@ impl<const AXES: usize> CycleInputs<AXES> {
 #[derive(Debug)]
 pub enum MasterRuntimeError<E> {
     ProductStartup(ProductStartupError),
+    DcCyclic(DcCyclicError),
     Control(ControlError),
     ScheduledDomain(ScheduledDomainError),
     ProcessInputPlan(ScheduledProcessInputPlanError),
@@ -355,12 +356,10 @@ impl<
         );
         let (dc, _) = build_cyclic_dc(product, startup_config.dc_datagram_index)
             .map_err(MasterRuntimeError::ProductStartup)?;
-        let controls = select_control_pool(
-            product,
-            dc_enabled.then_some(startup_config.dc_datagram_index),
-            Some(startup_config.monitor_datagram_index),
-        )
-        .map_err(MasterRuntimeError::Control)?;
+        let dc = configure_dc_window(dc, startup_config.dc_sync_window)
+            .map_err(MasterRuntimeError::DcCyclic)?;
+        let controls = select_control_pool(product, &dc, startup_config.monitor_datagram_index)
+            .map_err(MasterRuntimeError::Control)?;
 
         let mut required_gates = GateId::Domain.bit()
             | GateId::Link.bit()
@@ -447,7 +446,7 @@ impl<
             dc_enabled,
             master,
             dc,
-            dc_image: [0u8; 8],
+            dc_image: [0u8; DC_IMAGE_LEN],
             scratch: [0u8; MAX_ETHERNET_FRAME_LEN],
             controls,
             scheduler: ScheduledProductionServiceScheduler::new(),
@@ -470,6 +469,7 @@ impl<
             register_requests: EscRegisterRequestController::new(DEFAULT_REGISTER_DATAGRAM_INDEX),
             emergencies: SpscRing::new(),
             emergencies_consumed: 0,
+            emergency_overflows: 0,
             sdo_occupied: 0,
             shutdown_deadline_ns: None,
             next_generation: 1,
@@ -513,7 +513,7 @@ pub struct MasterRuntime<
     dc_enabled: bool,
     master: EthercatMaster<8, MAX_ETHERNET_FRAME_LEN>,
     dc: DcCyclicSync,
-    dc_image: [u8; 8],
+    dc_image: [u8; DC_IMAGE_LEN],
     scratch: [u8; MAX_ETHERNET_FRAME_LEN],
     controls: ControlRequestPool<8>,
     scheduler: ScheduledProductionServiceScheduler,
@@ -534,6 +534,7 @@ pub struct MasterRuntime<
     register_requests: EscRegisterRequestController<8>,
     emergencies: SpscRing<CoeEmergencyEvent, DEFAULT_EMERGENCY_EVENTS>,
     emergencies_consumed: u64,
+    emergency_overflows: u64,
     sdo_occupied: usize,
     shutdown_deadline_ns: Option<u64>,
     next_generation: u16,
@@ -759,10 +760,9 @@ impl<
         let period = self.product.metadata.base_period_ns;
         let budget = self.product.metadata.deadline_ns;
         let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
-        if self.next_generation == 0 {
-            self.next_generation = 1;
-        }
+        // Cyclic generations span all 16 bits, including zero. The next
+        // receive must use precisely the generation armed by this TX.
+        self.next_generation = generation.wrapping_add(1);
 
         let report = {
             let mut services =
@@ -920,7 +920,7 @@ impl<
             safe_process_image: self.copy_image.published(),
             shared_process_image: Some(self.copy_image.published_image()),
             plan: &self.motion_plan,
-            next_generation: generation.wrapping_add(1),
+            next_generation: self.next_generation,
             deadline_ns: now_ns + 2 * period,
             now_ns,
             transition_time_ns: now_ns,
@@ -978,8 +978,10 @@ impl<
         for slave in self.product.slaves {
             if let Some(mailbox) = self.sdo_bank.mailbox(slave.station_address) {
                 while let Some(event) = mailbox.pop_emergency() {
-                    self.emergencies_consumed += 1;
-                    let _ = emergency_producer.push(event);
+                    self.emergencies_consumed = self.emergencies_consumed.saturating_add(1);
+                    if emergency_producer.push(event).is_err() {
+                        self.emergency_overflows = self.emergency_overflows.saturating_add(1);
+                    }
                 }
             }
         }
@@ -1364,7 +1366,7 @@ impl<
             startup_phase: self.startup.phase(),
             all_slaves_configured,
             dc_enabled: self.dc_enabled,
-            dc_locked: self.dc.is_locked(),
+            dc_locked: self.dc.is_locked_for_cycle(cycle),
             domains,
             sdo_outstanding: self.sdo_occupied,
             emergencies_consumed: self.emergencies_consumed,
@@ -1379,6 +1381,29 @@ impl<
 
     pub fn pop_procbuf_event(&self) -> Option<ProcBufEvent> {
         self.procbuf.pop_event()
+    }
+
+    /// Drain one cyclic RX diagnostic, including the index and WKC evidence.
+    pub fn pop_wire_event(&self) -> Option<esop_ethercat_core::EventRecord> {
+        self.master.diagnostics().pop()
+    }
+
+    pub fn lost_wire_events(&self) -> usize {
+        self.master.diagnostics().lost_events()
+    }
+
+    /// Latest paired AL/DL observations, separate from startup state.
+    pub fn monitor_snapshots(&self) -> &[esop_ethercat_core::SlaveMonitorSnapshot] {
+        self.monitor.snapshots()
+    }
+
+    pub const fn lost_monitor_events(&self) -> u64 {
+        self.monitor.lost_events()
+    }
+
+    /// Overflow at the runtime's shared emergency queue, after mailbox delivery.
+    pub const fn emergency_overflows(&self) -> u64 {
+        self.emergency_overflows
     }
 
     pub fn pop_emergency(&self) -> Option<CoeEmergencyEvent> {

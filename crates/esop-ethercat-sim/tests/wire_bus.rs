@@ -91,6 +91,39 @@ fn golden_broadcast_response_counts_real_escs_and_advances_adp() {
 }
 
 #[test]
+fn dc_difference_broadcast_combines_sign_magnitude_and_saturates_extremes() {
+    let mut bus = VirtualBus::<3>::new(fixtures::dual_axis_io()).unwrap();
+    for (nanoseconds, expected) in [
+        (-10, 0x8000_000au32),
+        (10, 10),
+        (i64::MIN, 0xffff_ffff),
+        (i64::MAX, 0x7fff_ffff),
+    ] {
+        bus.inject(Fault::DcOffset {
+            slave: 1,
+            nanoseconds,
+        })
+        .unwrap();
+        let response = exchange(&mut bus, 7, 0, 0x092c, &[0; 4]);
+        assert_eq!(data(&response), &expected.to_le_bytes());
+        assert_eq!(wkc(&response), 2);
+        assert_eq!(&response[18..20], &3u16.to_le_bytes());
+    }
+    bus.inject(Fault::DcOffset {
+        slave: 0,
+        nanoseconds: 4,
+    })
+    .unwrap();
+    bus.inject(Fault::DcOffset {
+        slave: 1,
+        nanoseconds: -3,
+    })
+    .unwrap();
+    let response = exchange(&mut bus, 7, 0, 0x092c, &[0; 4]);
+    assert_eq!(data(&response), &0x8000_0007u32.to_le_bytes());
+}
+
+#[test]
 fn auto_increment_station_assignment_fixed_read_and_readwrite_are_stateful() {
     let mut bus = VirtualBus::<3>::new(fixtures::dual_axis_io()).unwrap();
     for i in 0..3 {

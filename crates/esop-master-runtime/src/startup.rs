@@ -1,18 +1,18 @@
 //! Phased allocation-free master startup (`MasterStartup` -> `MasterReady`).
 
 use crate::{
-    DEFAULT_DC_DATAGRAM_INDEX, DEFAULT_MONITOR_DATAGRAM_INDEX, DEFAULT_STATION_BASE,
-    build_cyclic_dc, select_control_pool,
+    DC_IMAGE_LEN, DEFAULT_DC_DATAGRAM_INDEX, DEFAULT_MONITOR_DATAGRAM_INDEX, DEFAULT_STATION_BASE,
+    MasterDcSyncWindow, build_cyclic_dc, configure_dc_window, select_control_pool,
 };
 use esop_ethercat_core::wire::MAX_ETHERNET_FRAME_LEN;
 use esop_ethercat_core::{
     ControlError, ControlRequestPool, ControlRxConsumer, CycleError, CycleReport, DatagramPlan,
-    DcClockConfig, DcClockController, DcClockError, DcCyclicSync, DcSyncConfig, DcSyncController,
-    DcSyncError, Domain, DomainError, DomainRegistryError, DomainSegment, EthercatMaster,
-    EthercatPort, EthercatState, FramePlan, FramePlanSet, FramePlanSetError, FramePoolError,
-    MAX_ESC_FMMUS, MAX_ESC_SYNC_MANAGERS, MappingConfigController, MappingConfigPhase,
-    MasterConfig, PdoConfigBatch, PdoConfigBatchError, PlanError, RequestState, ScheduleDomain,
-    ScheduleError, ScheduleTable, ScheduledDomainBank, ScheduledDomainError,
+    DcClockConfig, DcClockController, DcClockError, DcCyclicError, DcCyclicSync, DcSyncConfig,
+    DcSyncController, DcSyncError, Domain, DomainError, DomainRegistryError, DomainSegment,
+    EthercatMaster, EthercatPort, EthercatState, FramePlan, FramePlanSet, FramePlanSetError,
+    FramePoolError, MAX_ESC_FMMUS, MAX_ESC_SYNC_MANAGERS, MappingConfigController,
+    MappingConfigPhase, MasterConfig, PdoConfigBatch, PdoConfigBatchError, PlanError, RequestState,
+    ScheduleDomain, ScheduleError, ScheduleTable, ScheduledDomainBank, ScheduledDomainError,
     ScheduledPdoConfiguration, ScheduledProcessImageDomainEntry, ScheduledProcessInputEntry,
     ScheduledProcessInputPlanError, ScheduledProcessInputs, ScheduledProcessTxError,
     ScheduledProductionServiceCycleError, ScheduledProductionServiceFault,
@@ -35,6 +35,9 @@ pub struct MasterStartupConfig {
     pub destination_mac: [u8; 6],
     pub source_mac: [u8; 6],
     pub dc_datagram_index: u8,
+    /// When enabled, both the reference clock and the broadcast difference
+    /// must lock before the lifecycle guard admits motion. Requires a DC product.
+    pub dc_sync_window: Option<MasterDcSyncWindow>,
     pub monitor_datagram_index: u8,
     pub configuration_timeout_ns: u64,
     pub request_timeout_ns: u64,
@@ -48,6 +51,7 @@ impl MasterStartupConfig {
             destination_mac: [0xff; 6],
             source_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
             dc_datagram_index: DEFAULT_DC_DATAGRAM_INDEX,
+            dc_sync_window: None,
             monitor_datagram_index: DEFAULT_MONITOR_DATAGRAM_INDEX,
             configuration_timeout_ns: 10_000_000_000,
             request_timeout_ns: 20_000_000,
@@ -101,6 +105,10 @@ pub enum MasterStartupError<E, const DOMAINS: usize = 1> {
     Watchdog(WatchdogError),
     DcClock(DcClockError),
     DcSync(DcSyncError),
+    DcCyclic(DcCyclicError),
+    DcWindowTopologyMismatch {
+        position: u16,
+    },
     MissingDcTopology,
     Mapping(ProductMappingError),
     RxValidation(CycleReport),
@@ -190,11 +198,13 @@ impl<
         now_ns: u64,
         config: MasterStartupConfig,
     ) -> Result<Self, MasterStartupError<E, DOMAINS>> {
-        if SLAVES == 0 || DOMAINS == 0 || AXES > 32 || boot_id == 0 {
+        if SLAVES == 0 || SLAVES > u16::MAX as usize || DOMAINS == 0 || AXES > 32 || boot_id == 0 {
             return Err(MasterStartupError::InvalidProductShape);
         }
         let (dc, dc_enabled) = build_cyclic_dc(product, config.dc_datagram_index)
             .map_err(MasterStartupError::ProductStartup)?;
+        let dc =
+            configure_dc_window(dc, config.dc_sync_window).map_err(MasterStartupError::DcCyclic)?;
         let pdo_plan = product
             .build_generated_pdo_configuration_batch::<SLAVES, PDO_OPS>()
             .map_err(MasterStartupError::PdoBatchPlan)?;
@@ -225,12 +235,8 @@ impl<
             .start_startup(&mut startup, 1, now_ns, startup_cfg)
             .map_err(MasterStartupError::ProductStartup)?;
 
-        let controls = select_control_pool(
-            product,
-            dc_enabled.then_some(config.dc_datagram_index),
-            Some(config.monitor_datagram_index),
-        )
-        .map_err(MasterStartupError::Control)?;
+        let controls = select_control_pool(product, &dc, config.monitor_datagram_index)
+            .map_err(MasterStartupError::Control)?;
 
         let master = EthercatMaster::<8, MAX_ETHERNET_FRAME_LEN>::new_with_bus_transit_count(
             MasterConfig::new(config.destination_mac, config.source_mac),
@@ -491,6 +497,19 @@ impl<
                 .startup
                 .dc_topology()
                 .ok_or(MasterStartupError::MissingDcTopology)?;
+            if self.config.dc_sync_window.is_some() {
+                for slave in &self.product.slaves {
+                    if !topology
+                        .slave(slave.position)
+                        .is_some_and(|observed| observed.system_time_capable == slave.dc_required)
+                    {
+                        self.faulted = true;
+                        return Err(MasterStartupError::DcWindowTopologyMismatch {
+                            position: slave.position,
+                        });
+                    }
+                }
+            }
             self.clocks
                 .start(DcClockConfig::new(), &topology, 30, now_ns, now_ns)
                 .map_err(MasterStartupError::DcClock)?;
@@ -590,7 +609,7 @@ impl<
 
         let inhibited = [0u8; IMAGE];
         let mut scratch = [0u8; MAX_ETHERNET_FRAME_LEN];
-        let mut dc_image = [0u8; 8];
+        let mut dc_image = [0u8; DC_IMAGE_LEN];
         let step_delta = (self.product.metadata.base_period_ns / 10).max(10_000);
         let budget = self.product.metadata.deadline_ns.max(900_000);
 

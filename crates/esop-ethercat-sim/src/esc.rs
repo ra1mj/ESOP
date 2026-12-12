@@ -499,7 +499,11 @@ impl Esc {
                     let port = (a - 0x900) / 4;
                     ((port as u32 * 100) + 50).to_le_bytes()[a % 4]
                 } else if (0x92c..0x930).contains(&a) {
-                    (self.dc_fault as i32).to_le_bytes()[a - 0x92c]
+                    // ESC 0x092c encodes the sign in bit 31. Saturate large
+                    // injected errors so they cannot wrap into a healthy sample.
+                    let magnitude = self.dc_fault.unsigned_abs().min(0x7fff_ffff) as u32;
+                    let sign = u32::from(self.dc_fault < 0) << 31;
+                    (sign | magnitude).to_le_bytes()[a - 0x92c]
                 } else {
                     self.dc[a - 0x900]
                 }
