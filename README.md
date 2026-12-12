@@ -6,7 +6,7 @@
 
 ESOP 是面向机器人与机器控制的 Rust 实时控制运行时。它以固定容量、激活后零堆分配的 `#![no_std]` EtherCAT 主站为核心，将周期通信、CiA 402 驱动控制和失效关闭运动生命周期守卫与 Linux 监督、网络及诊断隔离。
 
-[架构与设计基线](docs/architecture.md) · [软件主站手册](docs/esop-linux-software-master.md) · [能力清单](capability_manifest.json)
+[三套 EtherCAT 实现的选型对照](docs/ethercat-stack-comparison.md) · [架构与设计基线](docs/architecture.md) · [软件主站手册](docs/esop-linux-software-master.md) · [能力清单](capability_manifest.json)
 
 ## 核心能力
 
@@ -17,7 +17,7 @@ ESOP 是面向机器人与机器控制的 Rust 实时控制运行时。它以固
 | 邮箱与 CoE | Expedited/segmented SDO、Complete Access、SDO Information 核验、Repeat Request/ACK、Emergency、8 槽有界请求池与纯静态无 CoE IO 从站支持 |
 | 时钟与运动 | DC 拓扑发现、时钟偏移与 SYNC0/SYNC1 编程、`0x092c` 同步窗监控及显式禁用 DC 支持；CiA 402 CSP/CSV/CST 模式、使能防跳变与受控停机 |
 | 生命周期 | Motion permit、命令时效、AL/DL 新鲜度检查、逐轴停机确认、显式 `0x0080` 维护故障复位和显式重新准入 |
-| 仿真与回放 | 独立 `no_std` 虚拟 ESC/总线、故障注入、绑定产品与场景的 classic PCAP 捕获及精确字节级回放 |
+| 仿真与回放 | 独立 `no_std` 虚拟 ESC/总线、故障注入、绑定产品与场景的有界 classic PCAP 捕获、精确回放与首个差异字节定位 |
 | 监督与诊断 | ProcBuf ABI v7、Protobuf v1、Unix 域数据报 IPC、Zenoh 网关、只读诊断 CLI（`esop`），以及 Linux CO-RE eBPF 运行时观测与事件归因 |
 
 软件验证与实物资格严格分离。真实从站互操作、物理 DC 精度、目标实时性能及 MCU 板级适配状态见下方[当前边界](#当前边界)与[能力清单](capability_manifest.json)。
@@ -68,6 +68,24 @@ cargo run --release -p esop-ethercat-linux-port --example r0_r2 -- \
 
 故障场景涵盖 `command_expiry`、`dc_fault`、`wkc_fault`、`link_fault`、`drive_fault` 和 `supervisor_restart`。详细说明见[软件主站手册](docs/esop-linux-software-master.md)。
 
+### 3. 复现一次异常并核对设备清单
+
+以下命令只使用虚拟总线。双轴示例在第 40 拍发送时注入一次错误工作计数，第 41 拍接收时应在 `diagnostics.json` 中看到 `WorkingCounterMismatch`，IO 的 25 个到期周期中有 24 个成功提交。
+
+```bash
+cargo run --locked --release -p esop-master -- --product dual-axis --cycles 100 \
+  --dc-window-ns 1000 --sim-wkc-fault-at 40 --output-dir build/master/wkc
+cat build/master/wkc/diagnostics.json
+
+mkdir -p build
+cargo run --locked -p esop-ethercat-linux-port --example probe -- \
+  --backend sim > build/sim-probe.json
+cargo run --locked -p esop-cfggen -- check-probe --backend sim \
+  --input config/examples/sim-dual-axis/product.json --probe build/sim-probe.json
+```
+
+两组命令使用不同的虚拟产品。主站的 `dual-axis` 绑定 `sim-r0-r2` 的 CSP 配置，独立探测工具的虚拟设备对应 `sim-dual-axis`。可在[诊断与故障回放指南](docs/esop-linux-software-master.md#周期诊断与故障回放)核对回放结果。离线比对只检查已观测的字段，详见[设备探测与电机适配](docs/motor-bringup.md)。
+
 ## 架构与工作区
 
 ```mermaid
@@ -88,7 +106,7 @@ flowchart TB
 | 职责 | 主要模块 |
 | --- | --- |
 | 实时协议与主站组合 | [ethercat-core](crates/esop-ethercat-core)、[lifecycle-guard](crates/esop-lifecycle-guard)、[profile-cia402](crates/esop-profile-cia402)、[master-runtime](crates/esop-master-runtime) |
-| 端口、仿真与可执行主站 | [ethercat-linux-port](crates/esop-ethercat-linux-port)、[ethercat-sim](crates/esop-ethercat-sim)、[master](crates/esop-master) |
+| 端口、仿真与可执行主站 | [ethercat-linux-port](crates/esop-ethercat-linux-port)、[ethercat-sim](crates/esop-ethercat-sim)、[capture](crates/esop-capture)、[master](crates/esop-master) |
 | 产品配置与激活 | [cfggen](crates/esop-cfggen)、[product-config](crates/esop-product-config)、[产品示例](config/examples) |
 | 跨层数据与协议 | [procbuf](crates/esop-procbuf)、[ipc](crates/esop-ipc)、[proto](crates/esop-proto) |
 | 网关与只读诊断 | [command-gateway](crates/esop-command-gateway)、[zenoh-gateway](crates/esop-zenoh-gateway)、[cli](crates/esop-cli) |
@@ -104,7 +122,8 @@ make ci
 
 | 命令 | 用途 |
 | --- | --- |
-| `make test-master-software` | 7 套产品配置一致性、三运动模式、Q1/Q2/Q4、故障、精确回放及报告导入 |
+| `make test-portable` | macOS / Linux 的工作区测试、Clippy 和仿真探测比对，排除 Linux 专用的 eBPF 加载器 |
+| `make test-master-software` | 7 套产品配置一致性、跨 2 次 16 位周期编号回绕、三运动模式、Q1/Q2/Q4、故障、精确回放及报告导入 |
 | `make test-master-soak` | Q4 的 360 万个 1 ms 周期（1 小时虚拟总线时间） |
 | `make ci` | 格式、Workspace 检查与测试、Clippy、release 构建、`no_std`、配置、协议与资格证据门禁 |
 | `make test-zenoh` | 真实 loopback router 集成测试（需安装指定版本 `zenohd`） |
@@ -117,7 +136,7 @@ make ci
 
 准备接入实际电机时，先参考[设备探测与电机适配指南](docs/motor-bringup.md)执行网卡枚举与无产品绑定的总线身份探测。
 
-- Linux `raw` 后端要求物理网络匹配编译期生成产品配置，且默认强制禁止运动输出；它仅作开发与 HIL 入口。
+- Linux `raw` 后端要求物理网络匹配编译期生成产品配置，且始终禁止运动使能；它仅作开发与 HIL 入口。
 - 可选邮箱协议（FoE/SoE/EoE）、双口环网冗余、ROS 2 节点及 STM32/HPMicro 板级端口不在当前交付范围内。
 - 真实驱动与 IO 互操作、物理 DC 精度、目标平台 jitter/WCET、实物长稳及功能安全认证仍需独立完成；具体声明以[能力清单](capability_manifest.json)和[已知限制](qualification/KNOWN_LIMITATIONS.md)为准。
 
@@ -125,6 +144,7 @@ make ci
 
 | 主题 | 文档 |
 | --- | --- |
+| 选型和源码对照 | [KickCAT、EtherCrab 与 ESOP](docs/ethercat-stack-comparison.md) |
 | 总体架构与边界 | [系统架构与设计基线](docs/architecture.md) |
 | 主站运行与电机接入 | [Linux 软件主站](docs/esop-linux-software-master.md)、[设备探测与电机适配](docs/motor-bringup.md) |
 | 配置与生命周期 | [产品配置生成与激活](docs/esop-product-configuration.md)、[运动生命周期守卫](docs/esop-motion-lifecycle-guard.md) |
