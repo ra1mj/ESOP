@@ -695,6 +695,7 @@
         "crates/esop-ethercat-linux-port/examples/r0_r2.rs",
         "crates/esop-ethercat-linux-port/examples/support/scenario.rs",
         "scripts/test-master-software.py",
+        "scripts/report-master-soak.py",
         "qualification/software_master_soak.json",
         "docs/esop-linux-software-master.md"
       ],
@@ -703,11 +704,13 @@
     {
       "id": "ethercat_hardware_discovery_probe",
       "status": "development_hil",
-      "scope": "Standalone Linux sysfs adapter enumeration and product-independent 32-slave sim/raw discovery with leased control/RX validation, total/request deadlines, complete SII identity/mailbox and ESC/AL/DC JSON observations",
+      "scope": "Standalone Linux sysfs adapter enumeration and product-independent 32-slave sim/raw discovery with leased control/RX validation, total/request deadlines, complete SII identity/mailbox and ESC/AL/DC JSON observations, plus offline product/ESI inventory comparison with explicit source selection",
       "evidence": [
         "crates/esop-ethercat-linux-port/examples/probe.rs",
         "crates/esop-ethercat-linux-port/examples/support/probe.rs",
         "crates/esop-ethercat-linux-port/tests/hardware_probe.rs",
+        "crates/esop-cfggen/src/generator/probe.rs",
+        "crates/esop-cfggen/tests/generation.rs",
         "scripts/test-hardware-probe.py",
         "docs/motor-bringup.md"
       ],
@@ -719,6 +722,7 @@
       "scope": "Bounded classic PCAP and product/time/scenario/direction sidecar, strict byte/time TX matching, timestamped RX delivery and full streaming evidence across capture-prefix overflow",
       "evidence": [
         "crates/esop-capture/src/lib.rs",
+        "crates/esop-capture/src/tests.rs",
         "crates/esop-ethercat-linux-port/examples/support/evidence.rs",
         "scripts/import-performance-measurements.py"
       ],
@@ -727,13 +731,14 @@
     {
       "id": "ethercat_master_runtime",
       "status": "implemented",
-      "scope": "Reusable allocation-free no_std MasterStartup -> MasterReady -> MasterRuntime composition and build-bound esop-master executable covering pure-IO and CiA 402 topologies, optional DC/CoE, bounded SDO/register/state/rescan/reconfigure operations, zero-allocation snapshots/events, finite and signal-driven continuous execution, PCAP replay and bounded verified-stop shutdown",
+      "scope": "Reusable allocation-free no_std MasterStartup -> MasterReady -> MasterRuntime composition and build-bound esop-master executable covering pure-IO and CiA 402 topologies, optional DC/CoE and BRD sync-window gating, 16-bit cyclic generation rollover, bounded SDO/register/state/rescan/reconfigure operations, zero-allocation snapshots/events, finite and signal-driven continuous execution, PCAP replay and bounded verified-stop shutdown",
       "evidence": [
         "crates/esop-master-runtime/src/lib.rs",
         "crates/esop-master-runtime/src/startup.rs",
         "crates/esop-master-runtime/src/runtime.rs",
         "crates/esop-master-runtime/tests/runtime.rs",
         "crates/esop-master/src/main.rs",
+        "crates/esop-master/src/diagnostics.rs",
         "crates/esop-master/tests/cli.rs",
         "config/examples/sim-single-axis/product.json",
         "docs/architecture.md",

@@ -10,7 +10,13 @@ CFGGEN_ARTIFACTS := device_inventory.json esop_product_config.h esop_product_con
 SOAK_CYCLES ?= 3600000
 SOAK_CAPTURE_LIMIT ?= 100000
 
-.PHONY: cfggen-master-examples test-master-software test-master-soak test-hardware-probe
+.PHONY: cfggen-master-examples test-master-software test-master-soak test-hardware-probe test-portable
+
+# Hosted tests on Unix without the Linux-only Aya/eBPF loader. Keep the
+# Linux CI gate intact, including the privileged jobs in .github/workflows.
+test-portable: test-hardware-probe
+	$(CARGO) test --locked --workspace --exclude esop-ebpf-runtime --all-features --all-targets
+	$(CARGO) clippy --locked --workspace --exclude esop-ebpf-runtime --all-features --all-targets -- -D warnings
 
 test-hardware-probe:
 	python3 scripts/test-hardware-probe.py --cargo "$(CARGO)"
@@ -23,7 +29,8 @@ test-master-software: cfggen-master-examples
 
 # One hour of virtual bus time at the Q4 1 ms period. This is software evidence.
 test-master-soak:
-	$(CARGO) run --release -p esop-ethercat-linux-port --example r0_r2 -- --backend sim --scenario Q4 --cycles $(SOAK_CYCLES) --capture-limit $(SOAK_CAPTURE_LIMIT) --output-dir build/r0-r2/soak
+	$(CARGO) run --release --locked -p esop-ethercat-linux-port --example r0_r2 -- --backend sim --scenario Q4 --cycles $(SOAK_CYCLES) --capture-limit $(SOAK_CAPTURE_LIMIT) --output-dir build/r0-r2/soak
+	python3 scripts/report-master-soak.py --expected-commit "$$(git rev-parse HEAD)" --cycles $(SOAK_CYCLES)
 
 .PHONY: test test-hil test-ipc test-zenoh test-ebpf-gateway-runtime test-ebpf-raw-port-runtime test-ebpf-process-exit-runtime test-ebpf-oom-runtime test-ebpf-scheduler-migration-runtime test-ebpf-scheduler-runqueue-runtime test-ebpf-softirq-runtime test-ebpf-page-fault-runtime test-ebpf-network-drop-runtime test-ebpf-observability-degradation-runtime check fmt-check lint release no-std bpf-syntax bpf capability-manifest proto-schema cfggen-example cfggen-runtime-example build-report cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification r2-release-gate measurement-import-tests zenoh-check setup-rust ci
 
