@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import uuid
@@ -14,6 +15,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ("device_inventory.json", "product_config.json", "probe.json", "comparison.json",
          "summary.json", "diagnostics.json", "allocations.json")
+BINARIES = ("esop-master", "esop-cfggen", "probe")
 SIM_VENDORS = {0xE500, 0x5A17E500}
 
 
@@ -43,6 +45,14 @@ def sha(path):
     return digest.hexdigest()
 
 
+def hex_digest(value, length=64):
+    return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def binary_hashes(directory):
+    return {name: sha(directory / "bin" / name) for name in BINARIES}
+
+
 def number(value):
     return int(value, 0) if isinstance(value, str) else value
 
@@ -51,6 +61,7 @@ def setup(directory):
     inventory, product = (load(directory / name) for name in FILES[:2])
     require(inventory["schema_version"] == "esop.device-inventory.v1"
             and product["schema_version"] == "esop.product-config.v2"
+            and hex_digest(product["config_sha256"])
             and inventory["config_sha256"] == product["config_sha256"]
             and inventory["devices"] == product["slaves"], "inventory/product mismatch")
     stations = inventory["devices"]
@@ -93,7 +104,7 @@ def check_probe(directory, interface, product, stations):
     return probe["slaves"]
 
 
-def external_sync(path, run_id, clocks, cycles, period, limit):
+def external_sync(path, run_id, clocks, cycles, period, limit, *, wakeup_max_ns=None):
     """Streaming common-timebase SYNC0 capture. Never infer skew from software timestamps."""
     require(0 < limit < period // 2, "invalid external skew limit")
     reference = next(c for c in clocks if c["dc"]["reference_clock"])
@@ -102,8 +113,11 @@ def external_sync(path, run_id, clocks, cycles, period, limit):
     peaks = [0] * len(clocks)
     period_errors = [0] * len(clocks)
     previous = None
+    first_app = previous_marker = None
+    min_offset = max_offset = 0
     count = 0
     digest = hashlib.sha256()
+    application_digest = hashlib.sha256()
     with path.open("rb") as stream:
         def lines():
             while raw := stream.readline(4097):
@@ -111,7 +125,10 @@ def external_sync(path, run_id, clocks, cycles, period, limit):
                 digest.update(raw)
                 yield raw.decode("ascii")
         reader = csv.reader(lines(), strict=True)
-        expected = ["run_id", "cycle"] + [f"pos_{c['position']}_ns" for c in clocks]
+        expected = ["run_id", "cycle"]
+        if wakeup_max_ns is not None:
+            expected += ["tx_ns", "application_ns"]
+        expected += [f"pos_{c['position']}_ns" for c in clocks]
         require(next(reader, None) == expected, f"scope columns must be {expected}")
         for row in reader:
             count += 1
@@ -119,6 +136,22 @@ def external_sync(path, run_id, clocks, cycles, period, limit):
                     and row[1] == str(count), f"scope run or cycle mismatch at row {count}")
             require(all(t.isdecimal() and len(t) <= 20 for t in row[2:]), "invalid edge time")
             edges = list(map(int, row[2:]))
+            require(all(t < 2**64 for t in edges), "edge time out of range")
+            if wakeup_max_ns is not None:
+                # TX and edges are on the instrument clock. FRMW payloads
+                # are on the host port clock. Never subtract across clocks.
+                marker, app, *edges = edges
+                application_digest.update(app.to_bytes(8, "little"))
+                require(0 <= edges[ref] - marker < period, "reference edge outside trigger cycle")
+                if first_app is None:
+                    first_app = app
+                else:
+                    require(marker > previous_marker and app > previous_app,
+                            "non-monotonic TX markers")
+                previous_marker, previous_app = marker, app
+                offset = app - first_app - (count - 1) * period
+                min_offset, max_offset = min(min_offset, offset), max(max_offset, offset)
+                require(max_offset - min_offset <= wakeup_max_ns, "FRMW host release mismatch")
             for i, edge in enumerate(edges):
                 if previous is not None:
                     error = abs(edge - previous[i] - period)
@@ -129,6 +162,7 @@ def external_sync(path, run_id, clocks, cycles, period, limit):
             previous = edges
     require(count == cycles, "incomplete external SYNC0 capture")
     return {"sha256": digest.hexdigest(), "cycles": count, "limit_ns": limit,
+            "frmw_application_sha256": application_digest.hexdigest() if first_app is not None else None,
             "reference_position": reference["position"],
             "within_limit": max(peaks + period_errors) <= limit,
             "peak_period_error_ns": {str(s["position"]): period_errors[i] for i, s in enumerate(clocks)},
@@ -159,7 +193,7 @@ def verify_domains(expected, reports, cycles):
     return valid
 
 
-def inspect(directory, scope):
+def inspect(directory, scope, instrument, waveform):
     run = load(directory / "acquisition.json")
     require(run["schema_version"] == "esop.inhibited-bench.v1" and run["hardware_qualified"] is False,
             "invalid acquisition")
@@ -169,8 +203,10 @@ def inspect(directory, scope):
             and len(run["run_id"]) == 32, "invalid run context")
     for key, length in (("run_id", 32), ("commit", 40), ("executable_sha256", 64)):
         value = run[key]
-        require(isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value),
-                f"invalid {key}")
+        require(hex_digest(value, length), f"invalid {key}")
+    require(run["binary_hashes"] == binary_hashes(directory)
+            and run["binary_hashes"]["esop-master"] == run["executable_sha256"],
+            "binary hash mismatch")
     require(run["hashes"] == {name: sha(directory / name) for name in FILES}, "artifact hash mismatch")
     product, stations, clocks = setup(directory)
     observed = check_probe(directory, run["interface"], product, stations)
@@ -180,7 +216,7 @@ def inspect(directory, scope):
                 and data["config_sha256"] == product["config_sha256"] and data["hardware_qualified"] is False,
                 "raw product or evidence source mismatch")
     schedule = diag["scheduling"]
-    require(schedule["paced"] is False and schedule["preempt_rt"] is True
+    require(diag["clock"] == "host_monotonic" and schedule["paced"] is False and schedule["preempt_rt"] is True
             and schedule["backup_interface"] is None and diag["redundancy"] is None
             and schedule["primary_interface"] == run["interface"]
             and schedule["timing_clock"] == "host_monotonic"
@@ -193,6 +229,11 @@ def inspect(directory, scope):
             and allocations == {"allocations": 0, "deallocations": 0, "reallocations": 0},
             "motion inhibition, shutdown or allocator evidence failed")
     c, final = diag["cyclic"], diag["final_state"]
+    require(summary["axis_count"] == len(product["axes"])
+            and summary["domain_count"] == len(product["domains"])
+            and summary["shutdown_cycles"] > 0 and summary["startup_wire_actions"] > 0
+            and (summary["final_lifecycle_state"], final["lifecycle"]) in
+            ((0, "Qualifying"), (1, "Ready")), "invalid inhibited runtime state")
     require(cycles >= 1000 and cycles == summary["executed_cycles"] == c["cycles"]
             and summary["period_ns"] == period and summary["slave_count"] == len(stations)
             and diag["cycle_error"] is None and len(final["stations"]) == len(observed)
@@ -204,11 +245,14 @@ def inspect(directory, scope):
         require(station["known"] is True and station["al_status"] & 0x1f == 8
                 and station["al_code"] == 0 and station["error"] is None
                 and station["station_address"] == probe["station_address"]
+                and station["position"] == probe["position"] and station["sample_sequence"] > 0
                 and 0 <= station["age_ns"] <= period * max(64, 24 * len(stations) + 32),
                 "missing, stale or invalid OP monitoring")
     window = final["sync_window"]
     require(window["limit_ns"] == run["window_ns"] and window["samples"] == final["cycle"]
-            and c["peak_sync_window_ns"] is not None, "incomplete DC evidence")
+            and type(c["peak_sync_window_ns"]) is int and c["peak_sync_window_ns"] >= 0
+            and type(c["dc_locked_cycles"]) is int and 0 <= c["dc_locked_cycles"] <= cycles,
+            "incomplete DC evidence")
     counters(c["receive"], "frames bytes datagrams unmatched_datagrams corrupt_frames wkc_mismatches "
              "timed_out_datagrams consumer_rejections budget_exhausted_cycles link_down_cycles "
              "transport_errors service_faults post_receive_deadline_misses")
@@ -220,12 +264,15 @@ def inspect(directory, scope):
             "invalid final cycle or DC mode")
     issues = []
     for key, condition in {
-        "communications": not (c["receive"]["frames"] and c["receive"]["datagrams"]) or any(
+        "communications": not (c["receive"]["frames"] >= cycles
+                               and c["receive"]["datagrams"] >= 2 * cycles
+                               and c["receive"]["bytes"] >= 14 * c["receive"]["frames"]) or any(
             v for k, v in c["receive"].items() if k not in ("frames", "bytes", "datagrams")),
         "outputs": any(c["output"].values()),
-        "deadlines": c["timing"]["deadline_misses"] or c["timing"]["max_completion_from_target_ns"] >= product["cycle"]["deadline_ns"],
+        "deadlines": (c["timing"]["deadline_misses"] or c["timing"]["first_missed_cycle"] is not None
+                      or c["timing"]["max_completion_from_target_ns"] >= product["cycle"]["deadline_ns"]),
         "process_data": not verify_domains(product["domains"], c["domains"], cycles),
-        "dc": (final["dc_locked"] is not True or c["dc_receive_errors"] or window["losses"]
+        "dc": (final["dc_locked"] is not True or window["state"] != "Locked" or c["dc_receive_errors"] or window["losses"]
                or window["missing"] or c["peak_sync_window_ns"] > run["window_ns"]
                or c["dc_locked_cycles"] < cycles - 2),
         "diagnostics": (any(diag["queue_losses"].values()) or diag["first_wire_error"] is not None
@@ -237,17 +284,43 @@ def inspect(directory, scope):
     latency = diag["host_or_virtual_latency"]
     for key in ("execution", "completion_from_target", "wakeup_lateness"):
         series = counters(latency[key], "samples bucket_ns max_ns p50_ns p99_ns p999_ns overflow")
-        require(series["samples"] == cycles and series["bucket_ns"] > 0
+        require(series["samples"] == cycles and series["bucket_ns"] == 1000
+                and series["overflow"] <= cycles
                 and series["p50_ns"] <= series["p99_ns"] <= series["p999_ns"] <= series["max_ns"],
                 "invalid timing distribution")
-    require(latency["completion_from_target"]["max_ns"] == c["timing"]["max_completion_from_target_ns"],
+    wakeup = latency["wakeup_lateness"]["max_ns"]
+    completion = latency["completion_from_target"]["max_ns"]
+    execution = latency["execution"]["max_ns"]
+    require(completion == c["timing"]["max_completion_from_target_ns"]
+            and wakeup == c["timing"]["max_wakeup_lateness_ns"]
+            and max(wakeup, execution) <= completion <= wakeup + execution,
             "inconsistent timing maxima")
-    edges = external_sync(scope, run["run_id"], clocks, cycles, period, run["window_ns"])
+    acquisition_sha = sha(directory / "acquisition.json")
+    witness = load(instrument)
+    require(witness["schema_version"] == "esop.sync0-instrument.v1"
+            and witness["trigger"] == "tx_frmw250_brd251"
+            and witness["run_id"] == run["run_id"]
+            and witness["acquisition_sha256"] == acquisition_sha
+            and witness["runtime_markers"] == final["cycle"], "instrument run mismatch")
+    channels = witness["channels"]
+    require(isinstance(channels, dict) and set(channels) == {"tx"} | {str(c["position"]) for c in clocks}
+            and all(isinstance(v, str) and v.strip() for v in
+                    [*channels.values(), witness["instrument_id"], witness["calibration_id"]])
+            and len(set(channels.values())) == len(channels), "invalid instrument channels")
+    require(waveform.stat().st_size > 0 and witness["waveform_sha256"] == sha(waveform)
+            and witness["waveform_sha256"] != witness["scope_sha256"], "waveform mismatch")
+    edges = external_sync(scope, run["run_id"], clocks, cycles, period, run["window_ns"],
+                          wakeup_max_ns=wakeup)
+    require(witness["scope_sha256"] == edges["sha256"], "scope hash mismatch")
+    require(diag["frmw_application_sha256"] == edges["frmw_application_sha256"],
+            "instrument FRMW payloads differ from master")
+    edges["instrument"] = witness
+    edges["alignment"] = "operator_exported_tx_markers"
     if not edges["within_limit"]:
         issues.append("external_dc")
     return {"run_id": run["run_id"], "hardware_qualified": False, "inhibited_checks_passed": not issues,
             "issues": issues, "host_latency": latency, "external_dc": edges,
-            "acquisition_sha256": sha(directory / "acquisition.json")}
+            "acquisition_sha256": acquisition_sha}
 
 
 def acquire(args):
@@ -260,19 +333,24 @@ def acquire(args):
     directory = args.directory.resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     product_path = args.product.resolve()
-    def cargo(*params, **kwargs):
-        return subprocess.run(["cargo", *params], cwd=ROOT, check=True, **kwargs)
-    cargo("build", "--release", "--locked", "-p", "esop-cfggen")
-    cargo("build", "--release", "--locked", "-p", "esop-ethercat-linux-port", "--example", "probe")
-    target = Path(json.loads(cargo("metadata", "--format-version", "1", "--no-deps",
-                                   stdout=subprocess.PIPE).stdout)["target_directory"]) / "release"
-    subprocess.run([target / "esop-cfggen", "--input", product_path, "--output", directory / "generated"], check=True)
+    target = directory / "cargo-target"
+    binaries = directory / "bin"
+    binaries.mkdir()
+    def cargo(*params, **env):
+        subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", target, *params],
+                       cwd=ROOT, check=True, env=dict(os.environ, **env))
+    cargo("-p", "esop-cfggen")
+    cargo("-p", "esop-ethercat-linux-port", "--example", "probe")
+    shutil.copy2(target / "release/esop-cfggen", binaries)
+    shutil.copy2(target / "release/examples/probe", binaries)
+    subprocess.run([binaries / "esop-cfggen", "--input", product_path, "--output", directory / "generated"], check=True)
     for name in FILES[:2]:
         (directory / name).write_bytes((directory / "generated" / name).read_bytes())
     product, stations, clocks = setup(directory)
     require(0 < args.window_ns < product["cycle"]["base_period_ns"] // 2, "invalid sync window")
-    cargo("build", "--release", "--locked", "-p", "esop-master",
-          env=dict(os.environ, ESOP_MASTER_PRODUCT_RS=str(directory / "generated/esop_product_config.rs")))
+    cargo("-p", "esop-master", ESOP_MASTER_PRODUCT_RS=str(directory / "generated/esop_product_config.rs"))
+    shutil.copy2(target / "release/esop-master", binaries)
+    hashes = binary_hashes(directory)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     run_id = uuid.uuid4().hex
     print(f"SYNC0 capture ID {run_id}, channels {[s['position'] for s in clocks]}", flush=True)
@@ -280,20 +358,23 @@ def acquire(args):
     def save(name, cmd):
         with (directory / name).open("xb") as out:
             subprocess.run(cmd, check=True, stdout=out)
-    save("probe.json", prefix + [target / "examples/probe", "--backend", "raw", "--iface",
+    save("probe.json", prefix + [binaries / "probe", "--backend", "raw", "--iface",
                                   args.interface, "--assign-stations"])
-    save("comparison.json", [target / "esop-cfggen", "check-probe", "--backend", "raw",
+    save("comparison.json", [binaries / "esop-cfggen", "check-probe", "--backend", "raw",
                               "--input", product_path, "--probe", directory / "probe.json"])
     check_probe(directory, args.interface, product, stations)
-    binary = target / "esop-master"
-    binary_sha = sha(binary)
+    binary = binaries / "esop-master"
+    require(hashes == binary_hashes(directory), "binary changed before raw startup")
     subprocess.run(prefix + [binary, "--product", "bound", "--backend", "raw", "--inhibit-motion",
                    "--iface", args.interface, "--rt-cpu", str(args.cpu), "--rt-priority", str(args.priority),
                    "--cycles", str(args.cycles), "--dc-window-ns", str(args.window_ns),
                    "--capture-limit", "0", "--output-dir", directory], check=True)
-    require(sha(binary) == binary_sha, "master executable changed during the run")
+    require(hashes == binary_hashes(directory), "binary changed during the run")
+    require(load(directory / "summary.json")["config_sha256"] == product["config_sha256"],
+            "master product differs from probe comparison")
     manifest = {"schema_version": "esop.inhibited-bench.v1", "hardware_qualified": False,
-                "run_id": run_id, "commit": commit, "executable_sha256": binary_sha,
+                "run_id": run_id, "commit": commit, "executable_sha256": hashes["esop-master"],
+                "binary_hashes": hashes,
                 "kernel": platform.release(), "cpu": args.cpu, "priority": args.priority,
                 "window_ns": args.window_ns, "interface": args.interface, "cycles": args.cycles,
                 "hashes": {name: sha(directory / name) for name in FILES}}
@@ -311,7 +392,8 @@ def main():
     for name in ("cycles", "cpu", "priority", "window-ns"):
         live.add_argument("--" + name, type=int, required=True)
     offline = commands.add_parser("inspect")
-    offline.add_argument("--scope", type=Path, required=True)
+    for name in ("scope", "instrument", "waveform"):
+        offline.add_argument("--" + name, type=Path, required=True)
     for command in (live, offline):
         command.add_argument("--directory", type=Path, required=True)
     args = cli.parse_args()
@@ -319,7 +401,7 @@ def main():
         if args.operation == "acquire":
             acquire(args)
             return 0
-        result = inspect(args.directory, args.scope)
+        result = inspect(args.directory, args.scope, args.instrument, args.waveform)
         print(json.dumps(result, indent=2))
         return 0 if result["inhibited_checks_passed"] else 1
     except (ValueError, OSError, TypeError, KeyError, IndexError, csv.Error, subprocess.CalledProcessError) as error:

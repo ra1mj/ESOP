@@ -10,6 +10,7 @@ use esop_procbuf::ProcBufEvent;
 use esop_product_config::ProductDomainConfig;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
 const EVENT_LIMIT: usize = 64;
@@ -143,6 +144,8 @@ pub struct RunDiagnostics {
     completion: Distribution,
     #[serde(skip)]
     execution: Distribution,
+    #[serde(skip)]
+    frmw_application: Sha256,
     dc_locked_cycles: u64,
     dc_receive_errors: u64,
     peak_abs_reference_offset_ns: u64,
@@ -184,6 +187,7 @@ impl RunDiagnostics {
             wakeup: Distribution::new(),
             completion: Distribution::new(),
             execution: Distribution::new(),
+            frmw_application: Sha256::new(),
             dc_locked_cycles: 0,
             dc_receive_errors: 0,
             peak_abs_reference_offset_ns: 0,
@@ -306,6 +310,10 @@ impl RunDiagnostics {
 
         let dc = runtime.dc();
         if dc.is_enabled() {
+            // Hash the eight application bytes from each regular cycle. The
+            // external instrument can independently extract these on TX.
+            self.frmw_application
+                .update(dc.last_application_time_ns().to_le_bytes());
             self.dc_locked_cycles += u64::from(tx.quality.distributed_clock_locked);
             self.dc_receive_errors += u64::from(received.dc_result.is_err());
             let monitor = dc.monitor();
@@ -387,6 +395,7 @@ impl RunDiagnostics {
             "backend": backend, "clock": if backend == "raw" { "host_monotonic" } else { "virtual" },
             "hardware_qualified": false, "cycle_error": error,
             "cyclic": self,
+            "frmw_application_sha256": dc.is_enabled().then(||crate::hex(&self.frmw_application.clone().finalize())),
             "startup_identity": identity,
             "host_or_virtual_latency": {
                 "wakeup_lateness": self.wakeup.json(), "completion_from_target": self.completion.json(),

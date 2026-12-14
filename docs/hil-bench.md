@@ -32,22 +32,47 @@ python3 scripts/hil_bench.py acquire \
   --cpu 3 --priority 40 --window-ns 1000 --execute-inhibited --sudo
 ```
 
-工具先生成产品并将其静态编入主站。随后运行 `probe` 和 `check-probe`。探测与配置不一致时不会继续执行主站。输出清单记录提交号、可执行文件 SHA-256、内核、接口、参数、运行 ID 和七份关联文件的摘要。采集失败时保留已有部分产物及错误，不能作为完整结果使用。静态摘要有助于发现混用文件，不提供来源认证。
+每次采集在新目录的 `cargo-target/` 内独立构建，并将 `esop-cfggen`、`probe` 和静态绑定产品的 `esop-master` 复制到该次采集的 `bin/`。探测或 `check-probe` 不匹配、程序摘要变化都会阻止主站启动。结束后再次验证程序和产品配置。保留 `bin/`、`acquisition.json` 和清单中七份 JSON 文件供复核。中间构建缓存 `cargo-target/` 不参与离线分析。失败时已有部分产物会保留，不可当作完整结果。应保持工作树与本次目录不被其他任务写入，摘要本身不提供来源认证。
 
-## 导入外部测量
+## 用总线帧关联独立测量
 
-CSV 列按配置中参与 DC 的站位置排序。每行一个基础周期，编号从 1 开始，时间为同一仪器上的非负整数纳秒值。下例只展示两行格式，完整文件应包含实际采集的全部行，且使用本次 `acquisition.json` 的运行 ID。
+采集前在主站 TX 方向接入被动 TAP，使用同一采集仪时基记录主站发出的 Ethernet 帧和所有 SYNC0 上升沿。先启动连续采集，再执行上文的 `acquire`，直到主站报告关停。仪器需要能在同一时间轴解码 EtherCAT 与数字通道，或提供经校准的同步采集。不能仅用主机日志、回环包或不同仪器的未同步时间戳。记录命令打印的运行 ID，保持现场总线独占。
+
+1. 在原始记录中识别 TX EtherType `0x88a4` 的双数据报帧。首个为 FRMW（命令 `0x0e`、索引 250、参考站寄存器 `0x0910`、8 字节），随后为 BRD（命令 `0x07`、索引 251、寄存器 `0x092c`、4 字节）。此帧在配置阶段也会出现，不能把首次出现当作第 1 拍。
+2. 从完整记录末端反向选取 `summary.executed_cycles + summary.shutdown_cycles` 个连续标记，与 `diagnostics.final_state.cycle` 核对，记录总数为 `runtime_markers`。剔除末尾的关停标记。若采集有丢包、记录结束点不明或无法区分 TX 和 RX，应重新采集。
+3. 每拍 `tx_ns` 是仪器测得的 TX 帧起始时刻。`application_ns` 是对应 FRMW 负载按小端解码的主站端口时钟值。独立记录参考站从该标记开始一个基础周期内的首个 SYNC0 边沿，再按各站配置的相对 shift 匹配同拍边沿。通道延迟须在导出时校准。若不能唯一关联每拍，停止分析。
+4. 保存原始仪器文件、导出的边沿 CSV 及仪器记录 JSON。CSV 按参与 DC 的位置顺序列出时间，全部为非负整数纳秒。以下仅示意两行。
 
 ```csv
-run_id,cycle,pos_0_ns,pos_1_ns
-<run_id>,1,1000000,1000080
-<run_id>,2,2000000,2000060
+run_id,cycle,tx_ns,application_ns,pos_0_ns,pos_1_ns
+<run_id>,1,950000,401000002,1000000,1000080
+<run_id>,2,1950000,402000001,2000000,2000060
+```
+
+仪器记录示例假设 10,000 拍运行和 1 拍关停。将占位项替换为真实值，使用 `sha256sum` 或 `shasum -a 256` 对相应文件的原始字节计算摘要。通道名称必须唯一。
+
+```json
+{
+  "schema_version": "esop.sync0-instrument.v1",
+  "run_id": "<acquisition.json 中的 run_id>",
+  "acquisition_sha256": "<acquisition.json 的摘要>",
+  "scope_sha256": "<edges.csv 的摘要>",
+  "waveform_sha256": "<原始仪器记录的摘要>",
+  "instrument_id": "<仪器编号>",
+  "calibration_id": "<校准记录号>",
+  "channels": {"tx": "ETH-TX", "0": "CH1", "1": "CH2"},
+  "trigger": "tx_frmw250_brd251",
+  "runtime_markers": 10001
+}
 ```
 
 ```sh
 python3 scripts/hil_bench.py inspect --directory build/hil/attempt-001 \
-  --scope /path/to/edges.csv > build/hil/attempt-001/result.json
+  --scope /path/to/edges.csv --instrument /path/to/instrument.json \
+  --waveform /path/to/recording.bin > build/hil/attempt-001/result.json
 ```
+
+工具检查三份外部记录与本次运行摘要的关联、TX 标记及各通道的单调性，要求每拍参考边沿落在相应 TX 标记后一个周期内。FRMW 的应用时间扣除整数拍间隔后，其变化范围不能超过主站记录的最大唤醒迟到。同时按正常周期次序将每个 FRMW 应用时间编码成八字节小端整数，连续拼接计算 SHA-256，不加分隔符、启动或关停记录。该摘要必须与主站 `diagnostics.json` 顶层的 `frmw_application_sha256` 完全一致。两个时基独立计算，禁止直接相减。报告中的 `alignment=operator_exported_tx_markers` 表示依赖操作人员和采集仪正确导出。程序不解码厂商专有波形，也无法自动证明触发正确、探头接线、校准有效或文件未经人为重标。只有 SYNC0 CSV 而无这些旁证时不能通过。
 
 - 每条通道的边沿时间减去其配置的 `shift_time0_ns`，再与同拍参考站作差，得到相位残差。每条通道还独立计算相邻边沿间隔相对基础周期的绝对误差，避免共同错误频率被误判为同步。此流程对两项误差均采用传入的 `--window-ns` 上限。
 - 检查覆盖实际启动身份、从站 OP 观测、Domain 到期数与读写 WKC、截止时间、状态发布、停机、分配、DC 窗与独立测量。拒绝顺序错误、缺边、重复边、不同运行 ID 和摘要不一致的输入。BRD 寄存器的按位或统计无法取代逐站边沿。
@@ -55,6 +80,6 @@ python3 scripts/hil_bench.py inspect --directory build/hil/attempt-001 \
 
 ## 时间与证据口径
 
-Linux 原始端口使用 [CLOCK_MONOTONIC 绝对定时](https://man7.org/linux/man-pages/man2/clock_nanosleep.2.html)，第 n 拍目标固定为原点加 n 个周期。原始端口在本代报文未收齐时允许最多 128 次追加空轮询，仍受接收时间、帧数和字节上限约束。运行时以计划唤醒时刻计算截止时间。错过整段预算时撤销许可，不提交新的正常帧，并尝试有界停机。
+Linux 原始端口使用 [CLOCK_MONOTONIC 绝对定时](https://man7.org/linux/man-pages/man2/clock_nanosleep.2.html)，第 n 拍目标固定为原点加 n 个周期。原始端口在 PREOP 配置期允许最多 4096 次追加空轮询，受该配置步从发送前起算的绝对截止时间约束。进入周期运行后最多追加 128 次空轮询，仍受 50 μs 接收预算、帧数和字节上限约束。运行时以计划唤醒时刻计算截止时间。错过整段预算时撤销许可，不提交新的正常帧，并尝试有界停机。
 
 `diagnostics.json` 中 `scheduling.timing_clock` 区分主机计时与虚拟计时。`host_or_virtual_latency` 给出唤醒迟到、入拍到控制完成、计划唤醒到控制完成三项分布。每桶为 1 μs，P50、P99、P99.9 取覆盖该分位数的桶上界，且不超过实测最大值。超过 4095 μs 的样本进入溢出桶，落在该桶的分位数保守报告最大值。统计不包含后置 ROS 序列化、文件写入和报表生成。它们引发的下一拍唤醒迟到会单独记录。

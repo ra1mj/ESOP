@@ -198,6 +198,34 @@ fn dual_axis_wkc_fault_replays_exactly_and_identifies_the_failed_domain() {
     assert_eq!(summary["shutdown_settled"], true);
     assert!((1..40).contains(&summary["active_cycles"].as_u64().unwrap()));
     let mut report = read_json(dir.join("diagnostics.json"));
+    // Reconstruct the independently observable trigger sequence from raw
+    // PCAP bytes. The configuration and stop markers must not enter it.
+    use esop_capture::{CaptureTrace, Direction, hex};
+    use esop_ethercat_core::wire::{Command as WireCommand, FrameView};
+    use sha2::{Digest, Sha256};
+    let sidecar = dir.join("trace.json");
+    let binding = serde_json::from_value(read_json(&sidecar)["binding"].clone()).unwrap();
+    let trace = CaptureTrace::load(&dir.join("trace.pcap"), &sidecar, &binding).unwrap();
+    let markers: Vec<_> = trace
+        .frames()
+        .iter()
+        .filter(|f| f.direction == Direction::Tx)
+        .filter_map(|frame| {
+            let view = FrameView::parse(frame.bytes()).unwrap();
+            let first = view.datagrams().next().unwrap().unwrap();
+            (first.header.command == WireCommand::Frmw && first.header.index == 250)
+                .then_some(first.payload)
+        })
+        .collect();
+    let stop = markers.len() - summary["shutdown_cycles"].as_u64().unwrap() as usize;
+    let start = stop - summary["executed_cycles"].as_u64().unwrap() as usize;
+    assert!(start > 0);
+    let mut digest = Sha256::new();
+    for payload in &markers[start..stop] {
+        assert_eq!(payload.len(), 8);
+        digest.update(payload);
+    }
+    assert_eq!(report["frmw_application_sha256"], hex(&digest.finalize()));
     assert_eq!(report["schema_version"], "esop.master-diagnostics.v1");
     assert_eq!(report["clock"], "virtual");
     assert_eq!(report["hardware_qualified"], false);
