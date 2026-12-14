@@ -338,3 +338,179 @@ fn invalid_options_cannot_start_transport_or_produce_a_success_report() {
     assert_eq!(overflow.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&overflow.stderr).contains("time range"));
 }
+
+#[cfg(unix)]
+#[test]
+fn paced_sim_records_host_latency_and_separates_the_virtual_bus_clock() {
+    let dir = temp_dir("paced");
+    let output = Command::new(bin())
+        .args(["--paced", "--cycles", "60", "--output-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = read_json(dir.join("diagnostics.json"));
+    assert_eq!(report["clock"], "virtual");
+    assert_eq!(report["scheduling"]["timing_clock"], "host_monotonic");
+    assert_eq!(report["startup_identity"][0]["serial"], 1);
+    let latency = &report["host_or_virtual_latency"]["completion_from_target"];
+    assert_eq!(latency["samples"], 60);
+    assert!(latency["max_ns"].as_u64().unwrap() > 0);
+    assert!(latency["p99_ns"].as_u64().unwrap() <= latency["max_ns"].as_u64().unwrap());
+    assert!(!dir.join("trace.pcap").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn physical_and_host_modes_reject_ambiguous_or_partial_configuration() {
+    for args in [
+        &["--backup-iface", "abc"][..],
+        &[
+            "--backend",
+            "raw",
+            "--iface",
+            "esop-missing",
+            "--backup-iface",
+            "esop-missing",
+        ],
+        &["--rt-priority", "22"],
+        &["--rt-cpu", "0", "--rt-priority", "22"],
+        &["--paced", "--rt-cpu", "0", "--rt-priority", "100"],
+        &["--paced", "--pcap", "test", "--sidecar", "other"],
+        &["--ros-commands"],
+        &["--paced", "--ros-local", "/tmp/xx", "--ros-peer", "/tmp/xx"],
+        &[
+            "--backend",
+            "raw",
+            "--iface",
+            "esop-missing",
+            "--ros-local",
+            "/tmp/q",
+            "--ros-peer",
+            "/tmp/p",
+        ],
+    ] {
+        let result = Command::new(bin()).args(args).output().unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "{args:?} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn paced_supervisor_admits_csp_command_then_stops_on_expiry() {
+    use esop_ipc::{
+        EndpointError, UnixDatagramEndpoint,
+        payloads::{CommandFrameIdentity, RobotId, encode_command_frame},
+    };
+    use esop_proto::{
+        Message,
+        v1::{JointTarget, MotionCommand, RobotState},
+    };
+    let dir = temp_dir("ros");
+    // Keep both absolute names below Darwin's sockaddr_un limit.
+    let local = dir.join("m");
+    let peer = dir.join("p");
+    let endpoint = UnixDatagramEndpoint::bind(&peer, &local).unwrap();
+    let mut child = Command::new(bin())
+        .args([
+            "--paced",
+            "--product",
+            "single-axis",
+            "--cycles",
+            "400",
+            "--ros-commands",
+            "--ros-local",
+        ])
+        .arg(&local)
+        .arg("--ros-peer")
+        .arg(&peer)
+        .arg("--output-dir")
+        .arg(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut sent = false;
+    let mut moved = false;
+    let mut revoked = false;
+    let stop = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < stop {
+        let frame = match endpoint.receive() {
+            Ok(f) => f,
+            Err(EndpointError::WouldBlock) => {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+                continue;
+            }
+            Err(e) => panic!("receive: {e:?}"),
+        };
+        let state = RobotState::decode(frame.payload()).unwrap();
+        let life = state.lifecycle.unwrap();
+        let joint = &state.joints[0];
+        if sent {
+            moved |= (joint.position - 0.001).abs() < 1e-6;
+            revoked |= !life.motion_permit_current;
+        } else if state.sequence > 25 && life.motion_permit_current && joint.quality & 64 != 0 {
+            let h = frame.header();
+            let id = CommandFrameIdentity::new(
+                RobotId::new("esop").unwrap(),
+                h.robot_id,
+                h.boot_id,
+                h.layout_hash,
+            )
+            .unwrap();
+            let msg = MotionCommand {
+                robot_id: "esop".into(),
+                boot_id: h.boot_id,
+                source_id: 1,
+                permit_epoch: life.permit_epoch,
+                sequence: 10,
+                deadline_ns: h.monotonic_time_ns + 80_000_000,
+                axis_mask: 1,
+                authority: 1,
+                policy_version: 1,
+                requested_mode: 8,
+                schema_version: 1,
+                joints: vec![JointTarget {
+                    axis: 0,
+                    position: 0.001,
+                    max_velocity: 2.0,
+                    max_torque: 5.0,
+                    ..Default::default()
+                }],
+            };
+            endpoint
+                .send(&encode_command_frame(id, &msg, h.monotonic_time_ns).unwrap())
+                .unwrap();
+            sent = true;
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        sent && moved && revoked,
+        "sent={sent} moved={moved} revoked={revoked}"
+    );
+    let report = read_json(dir.join("diagnostics.json"));
+    assert_eq!(report["ros2"]["last_command_sequence"], 10);
+    assert_eq!(
+        read_json(dir.join("summary.json"))["post_activation_zero_allocations"],
+        true
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

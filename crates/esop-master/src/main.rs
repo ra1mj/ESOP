@@ -1,6 +1,11 @@
 //! Build-bound Linux EtherCAT software master executable (`esop-master`).
 mod activation;
 mod diagnostics;
+#[cfg(target_os = "linux")]
+mod raw;
+mod realtime;
+#[cfg(unix)]
+mod ros;
 use esop_capture as capture;
 
 #[global_allocator]
@@ -61,14 +66,26 @@ mod dual_axis_product {
     ));
 }
 
+mod mixed_vendor_product {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/examples/sim-mixed-vendor/expected/esop_product_config.rs"
+    ));
+}
+
 mod bound_product {
     include!(concat!(env!("OUT_DIR"), "/bound_product_config.rs"));
 }
 
 const USAGE: &str = "Usage: esop-master [OPTIONS]
-  --product single-axis|dual-axis|bound  Generated product (default: single-axis at 1 ms)
+  --product single-axis|dual-axis|mixed-vendor|bound  Generated product (default: single-axis at 1 ms)
   --backend sim|replay|raw               Transport backend (default: sim)
   --iface NAME                           Network interface (required for raw; forbidden otherwise)
+  --backup-iface NAME                    Single-active second path (raw only, same station order)
+  --paced                                Pace finite or continuous simulation on the host clock
+  --rt-cpu N --rt-priority N             Strict Linux PREEMPT_RT, pin CPU, mlockall and SCHED_FIFO
+  --ros-local PATH --ros-peer PATH       Publish IPC states to ROS 2 (paced sim only)
+  --ros-commands                         Accept expiring CSP targets from the bridge (opt in)
   --cycles N|continuous                  Cyclic run length (default: 200)
   --continuous                           Run continuously until SIGINT/SIGTERM (or --max-cycles)
   --max-cycles N                         Optional safety bound for --continuous runs
@@ -85,6 +102,7 @@ const USAGE: &str = "Usage: esop-master [OPTIONS]
 enum ProductChoice {
     SingleAxis,
     DualAxis,
+    MixedVendor,
     Bound,
 }
 
@@ -104,8 +122,14 @@ enum RunLength {
 struct CliArgs {
     product: ProductChoice,
     backend: BackendChoice,
-    #[cfg(target_os = "linux")]
     iface: Option<String>,
+    backup_iface: Option<String>,
+    paced: bool,
+    #[cfg(unix)]
+    ros: Option<(PathBuf, PathBuf)>,
+    #[cfg(unix)]
+    ros_commands: bool,
+    rt: Option<realtime::Settings>,
     run_length: RunLength,
     inhibit_motion: bool,
     shutdown_timeout_ms: u64,
@@ -119,7 +143,7 @@ struct CliArgs {
 
 enum ParseOutcome {
     Help,
-    Run(CliArgs),
+    Run(Box<CliArgs>),
 }
 
 fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, String> {
@@ -131,6 +155,13 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
     let mut product = default_product;
     let mut backend = BackendChoice::Sim;
     let mut iface = None;
+    let mut backup_iface = None;
+    let mut paced = false;
+    let mut ros_local = None;
+    let mut ros_peer = None;
+    let mut ros_commands = false;
+    let mut cpu = None;
+    let mut priority = None;
     let mut continuous = false;
     let mut cycles_arg: Option<String> = None;
     let mut max_cycles = None;
@@ -157,6 +188,7 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
                 product = match v.as_str() {
                     "single-axis" | "single" => ProductChoice::SingleAxis,
                     "dual-axis" | "dual" => ProductChoice::DualAxis,
+                    "mixed-vendor" => ProductChoice::MixedVendor,
                     "bound" => ProductChoice::Bound,
                     _ => return Err(format!("unknown --product {v}")),
                 };
@@ -170,6 +202,31 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
                     _ => return Err(format!("unknown --backend {v}")),
                 };
             }
+            "--ros-local" => {
+                ros_local = Some(PathBuf::from(iter.next().ok_or("missing --ros-local")?))
+            }
+            "--ros-peer" => {
+                ros_peer = Some(PathBuf::from(iter.next().ok_or("missing --ros-peer")?))
+            }
+            "--ros-commands" => ros_commands = true,
+            "--paced" => paced = true,
+            "--rt-cpu" => {
+                cpu = Some(
+                    iter.next()
+                        .ok_or("missing --rt-cpu")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --rt-cpu")?,
+                )
+            }
+            "--rt-priority" => {
+                priority = Some(
+                    iter.next()
+                        .ok_or("missing --rt-priority")?
+                        .parse::<i32>()
+                        .map_err(|_| "invalid --rt-priority")?,
+                )
+            }
+            "--backup-iface" => backup_iface = Some(iter.next().ok_or("missing --backup-iface")?),
             "--iface" => {
                 let v = iter.next().ok_or("missing value for --iface")?;
                 if v.trim().is_empty() {
@@ -269,6 +326,35 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
         }
     };
 
+    if product == ProductChoice::MixedVendor && backend == BackendChoice::Raw {
+        return Err("mixed-vendor is a synthetic simulation fixture".into());
+    }
+    if let Some(backup) = &backup_iface
+        && (backend != BackendChoice::Raw
+            || backup.trim().is_empty()
+            || Some(backup) == iface.as_ref())
+    {
+        return Err("--backup-iface needs raw and a distinct second interface".into());
+    }
+    if paced
+        && (backend != BackendChoice::Sim
+            || pcap.is_some()
+            || capture_limit.is_some_and(|limit| limit != 0))
+    {
+        return Err("--paced requires sim without capture".into());
+    }
+    let rt = match (cpu, priority) {
+        (None, None) => None,
+        (Some(cpu), Some(fifo_priority @ 1..=99))
+            if cfg!(target_os = "linux") && (paced || backend == BackendChoice::Raw) =>
+        {
+            Some(realtime::Settings { cpu, fifo_priority })
+        }
+        _ => return Err(
+            "real-time settings require Linux raw or paced sim, --rt-cpu and --rt-priority 1..99"
+                .into(),
+        ),
+    };
     match backend {
         BackendChoice::Raw => {
             #[cfg(not(target_os = "linux"))]
@@ -321,6 +407,17 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
     {
         return Err("capture requires a finite --cycles N".into());
     }
+    if (ros_local.is_some() || ros_peer.is_some() || ros_commands)
+        && (!cfg!(unix)
+            || !paced
+            || rt.is_some()
+            || product == ProductChoice::Bound
+            || (ros_commands && inhibit_motion)
+            || !ros_local.as_ref().is_some_and(|p| p.is_absolute())
+            || !ros_peer.as_ref().is_some_and(|p| p.is_absolute()))
+    {
+        return Err("ROS requires --paced, a built-in simulated product, absolute --ros-local and --ros-peer, no RT policy, and no inhibition for commands".into());
+    }
     let mut paths: Vec<_> = pcap.iter().chain(&sidecar).cloned().collect();
     if let Some(dir) = &output_dir {
         for name in ["summary.json", "diagnostics.json", "allocations.json"] {
@@ -331,6 +428,7 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
             paths.extend([dir.join("trace.pcap"), dir.join("trace.json")]);
         }
     }
+    paths.extend(ros_local.iter().chain(&ros_peer).cloned());
     for (i, path) in paths.iter().enumerate() {
         for other in &paths[..i] {
             if capture::same_path(path, other).map_err(|e| format!("check file paths: {e}"))? {
@@ -342,11 +440,17 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
             }
         }
     }
-    Ok(ParseOutcome::Run(CliArgs {
+    Ok(ParseOutcome::Run(Box::new(CliArgs {
+        #[cfg(unix)]
+        ros: ros_local.zip(ros_peer),
+        #[cfg(unix)]
+        ros_commands,
         product,
         backend,
-        #[cfg(target_os = "linux")]
         iface,
+        backup_iface,
+        paced,
+        rt,
         run_length,
         inhibit_motion,
         shutdown_timeout_ms,
@@ -356,7 +460,7 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
         pcap,
         sidecar,
         output_dir,
-    }))
+    })))
 }
 
 #[derive(Debug)]
@@ -365,6 +469,8 @@ enum PortBackendError {
     Replay(capture::ReplayError),
     #[cfg(target_os = "linux")]
     Raw(std::io::Error),
+    #[cfg(target_os = "linux")]
+    Redundant(esop_ethercat_core::RedundancyError<std::io::Error>),
 }
 
 impl std::fmt::Display for PortBackendError {
@@ -374,6 +480,8 @@ impl std::fmt::Display for PortBackendError {
             Self::Replay(e) => write!(f, "replay: {e:?}"),
             #[cfg(target_os = "linux")]
             Self::Raw(e) => write!(f, "raw: {e}"),
+            #[cfg(target_os = "linux")]
+            Self::Redundant(e) => write!(f, "dual port: {e:?}"),
         }
     }
 }
@@ -409,7 +517,7 @@ enum RuntimePort {
     },
     Replay(Box<ReplayPort>),
     #[cfg(target_os = "linux")]
-    Raw(Box<RecordingPort<esop_ethercat_linux_port::LinuxRawPort>>),
+    Raw(Box<RecordingPort<raw::Raw>>),
 }
 
 impl RuntimePort {
@@ -418,14 +526,7 @@ impl RuntimePort {
             Self::Sim { bus: p, .. } => p.advance_to_ns(now_ns).map_err(PortBackendError::Sim),
             Self::Replay(p) => p.advance_to(now_ns).map_err(PortBackendError::Replay),
             #[cfg(target_os = "linux")]
-            Self::Raw(p) => {
-                let current = p.now_ns();
-                if current < now_ns {
-                    std::thread::sleep(std::time::Duration::from_nanos(now_ns - current));
-                }
-                p.port.refresh_link_state().map_err(PortBackendError::Raw)?;
-                Ok(())
-            }
+            Self::Raw(p) => p.port.advance_to(now_ns),
         }
     }
 
@@ -502,7 +603,7 @@ impl EthercatPort for RuntimePort {
             }
             Self::Replay(p) => p.tx_submit(frame).map_err(PortBackendError::Replay),
             #[cfg(target_os = "linux")]
-            Self::Raw(p) => p.tx_submit(frame).map_err(PortBackendError::Raw),
+            Self::Raw(p) => p.tx_submit(frame),
         }
     }
 
@@ -514,7 +615,7 @@ impl EthercatPort for RuntimePort {
             Self::Sim { bus: p, .. } => p.rx_poll(destination).map_err(PortBackendError::Sim),
             Self::Replay(p) => p.rx_poll(destination).map_err(PortBackendError::Replay),
             #[cfg(target_os = "linux")]
-            Self::Raw(p) => p.rx_poll(destination).map_err(PortBackendError::Raw),
+            Self::Raw(p) => p.rx_poll(destination),
         }
     }
 }
@@ -555,6 +656,9 @@ fn build_sim_bus_for_product<const SLAVES: usize, const DOMAINS: usize, const AX
         };
         let req_id = slave.requesting_id.unwrap_or(0);
         match (slave.kind, slave.identity.product_code) {
+            (ProductSlaveKind::Cia402Drive, 0x4020) if slave.identity.vendor_id == 0x5a17_e500 => {
+                fixtures::alternate_drive(serial, req_id)
+            }
             (ProductSlaveKind::Cia402Drive, 0x4023) => fixtures::load_drive_with_io(serial, req_id),
             (ProductSlaveKind::Cia402Drive, 0x4022) => fixtures::load_drive(serial, req_id),
             (ProductSlaveKind::Cia402Drive, _) => fixtures::extended_drive(serial, req_id),
@@ -576,8 +680,9 @@ fn open_port<const SLAVES: usize, const DOMAINS: usize, const AXES: usize>(
     product: &StaticProductConfig<'static, SLAVES, DOMAINS, AXES>,
     cli: &CliArgs,
 ) -> Result<RuntimePort, String> {
-    let record_requested =
-        (cli.pcap.is_some() || cli.output_dir.is_some()) && cli.capture_limit != Some(0);
+    let record_requested = (cli.pcap.is_some() || cli.output_dir.is_some())
+        && cli.capture_limit != Some(0)
+        && !cli.paced;
     let binding_cycles = match cli.run_length {
         RunLength::Finite(n) => n,
         RunLength::Continuous { max_cycles } => max_cycles.unwrap_or(1),
@@ -624,8 +729,11 @@ fn open_port<const SLAVES: usize, const DOMAINS: usize, const AXES: usize>(
             #[cfg(target_os = "linux")]
             {
                 let iface = cli.iface.as_deref().ok_or("missing --iface")?;
-                let raw = esop_ethercat_linux_port::LinuxRawPort::open(iface)
-                    .map_err(|e| format!("open raw interface {iface}: {e}"))?;
+                let raw = raw::Raw::open(
+                    iface,
+                    cli.backup_iface.as_deref(),
+                    product.metadata.base_period_ns,
+                )?;
                 let mut recording = RecordingPort {
                     port: raw,
                     trace: None,
@@ -664,7 +772,11 @@ fn run_product<
     product: &'static StaticProductConfig<'static, SLAVES, DOMAINS, AXES>,
     cli: &CliArgs,
 ) -> Result<(), String> {
-    const BOOT_ID: u64 = 0xe501_2026;
+    let boot_id = if cli.paced {
+        realtime::now_ns().map_err(|e| e.to_string())?.max(1)
+    } else {
+        0xe501_2026
+    };
     if let RunLength::Finite(n)
     | RunLength::Continuous {
         max_cycles: Some(n),
@@ -677,8 +789,42 @@ fn run_product<
         return Err("requested run exceeds the nanosecond time range".into());
     }
     let mut port = open_port(product, cli)?;
-    let procbuf = ProcBuf::<AXES, IO, DOMAINS, EVENTS>::new(product.metadata.robot_id, BOOT_ID);
+    let mut diagnostics =
+        diagnostics::RunDiagnostics::new(&product.domains, product.metadata.deadline_ns);
+    let preempt_rt = realtime::preempt_rt();
+    let rt_guard = cli
+        .rt
+        .map(realtime::Guard::enter)
+        .transpose()
+        .map_err(|e| format!("real-time setup failed: {e}"))?;
+    let host_time = || realtime::now_ns().map_err(|e| format!("read host clock: {e}"));
+    if cli.paced {
+        port.advance_to(host_time()?)
+            .map_err(|e| format!("paced clock origin: {e}"))?;
+    }
+    let procbuf = ProcBuf::<AXES, IO, DOMAINS, EVENTS>::new(product.metadata.robot_id, boot_id);
 
+    #[cfg(unix)]
+    let mut supervisor = cli
+        .ros
+        .as_ref()
+        .map(|(local, peer)| {
+            esop_ros2_supervisor::Supervisor::bind(
+                local,
+                peer,
+                "esop",
+                17,
+                &procbuf,
+                cli.ros_commands
+                    .then(|| ros::policy(&product.axes, product.metadata.policy_version)),
+            )
+        })
+        .transpose()
+        .map_err(|e| format!("bind ROS supervisor: {e}"))?;
+    #[cfg(unix)]
+    let mut ros_targets = ros::Targets::<AXES>::new();
+    #[cfg(unix)]
+    let mut last_sequence = 0;
     let start_now = if port.now_ns() == 0 {
         port.advance_by(1_000)
             .map_err(|e| format!("initial clock advance: {e}"))?;
@@ -689,10 +835,15 @@ fn run_product<
 
     let mut startup = MasterStartup::<SLAVES, DOMAINS, AXES, 2048, 64>::start::<PortBackendError>(
         product,
-        BOOT_ID,
+        boot_id,
         start_now,
         MasterStartupConfig {
             dc_sync_window: cli.dc_window_ns.map(MasterDcSyncWindow::new),
+            rx_empty_retries: if cli.backend == BackendChoice::Raw {
+                128
+            } else {
+                0
+            },
             ..MasterStartupConfig::new()
         },
     )
@@ -702,8 +853,6 @@ fn run_product<
         .run_until_ready(&mut port, 120_000, |p, dt| p.advance_by(dt))
         .map_err(|e| format!("master startup failed: {e:?}"))?;
 
-    let mut diagnostics =
-        diagnostics::RunDiagnostics::new(&product.domains, product.metadata.deadline_ns);
     let mut ready = startup
         .finish::<8, 1024, IO, EVENTS, 512, 16>(&procbuf)
         .map_err(|e| format!("product activation failed: {e:?}"))?;
@@ -712,7 +861,18 @@ fn run_product<
         .map_err(|e| format!("domain storage build failed: {e:?}"))?;
 
     let period = product.metadata.base_period_ns;
-    let origin = cycle_target(port.now_ns(), period, 1)?;
+    let origin = cycle_target(
+        if cli.paced {
+            port.now_ns().max(host_time()?)
+        } else {
+            port.now_ns()
+        },
+        period,
+        1,
+    )?;
+    if cli.paced {
+        realtime::sleep_until(origin).map_err(|e| e.to_string())?;
+    }
     port.advance_to(origin)
         .map_err(|e| format!("advance to origin: {e:?}"))?;
 
@@ -761,9 +921,13 @@ fn run_product<
 
             executed_cycles += 1;
             let target_now = cycle_target(origin, period, executed_cycles)?;
+            if cli.paced {
+                realtime::sleep_until(target_now).map_err(|e| format!("host pacing: {e}"))?;
+            }
             port.advance_to(target_now)
                 .map_err(|e| format!("cycle {executed_cycles} clock advance: {e:?}"))?;
             let now = port.now_ns();
+            let wakeup = if cli.paced { host_time()? } else { now };
             if cli.sim_wkc_fault_at == Some(executed_cycles)
                 && let RuntimePort::Sim {
                     pending_wkc_fault, ..
@@ -772,13 +936,35 @@ fn run_product<
                 *pending_wkc_fault = true;
             }
 
+            // Serialization and Unix datagram I/O are hosted work, confined
+            // to paced simulation. The control step rechecks the permit.
+            #[cfg(unix)]
+            if cli.ros_commands
+                && let Some(supervisor) = &mut supervisor
+                && supervisor
+                    .poll_command(&procbuf, wakeup)
+                    .map_err(|e| format!("ROS command rejected: {e}"))?
+                    .is_some()
+            {
+                let now = host_time()?;
+                let command = procbuf
+                    .read_command(now, &mut last_sequence)
+                    .map_err(|e| format!("ROS command page rejected: {e:?}"))?;
+                ros_targets.accept(
+                    &command.command,
+                    runtime.guard(),
+                    &product.axes,
+                    now,
+                    period,
+                )?;
+            }
             {
                 let _activated = activation::enter();
                 if motion_allowed && !armed && runtime.snapshot().gates_ready {
                     runtime
                         .request_motion_permit(
                             MotionPermit {
-                                boot_id: BOOT_ID,
+                                boot_id,
                                 source_id: 1,
                                 permit_epoch: 1,
                                 sequence: 1,
@@ -805,8 +991,12 @@ fn run_product<
                     CycleInputs::inhibited()
                 };
 
+                #[cfg(unix)]
+                if cli.ros_commands {
+                    inputs = ros_targets.next(runtime.guard(), host_time()?);
+                }
                 inputs.deadline_met = now.saturating_sub(target_now) < product.metadata.deadline_ns;
-                let outcome = runtime.run_cycle(&mut port, now, inputs);
+                let outcome = runtime.run_cycle_at(&mut port, target_now, now, inputs);
                 diagnostics.drain(&mut runtime);
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
@@ -819,7 +1009,21 @@ fn run_product<
                 if runtime.guard().state() == LifecycleState::Active {
                     active_cycles += 1;
                 }
-                diagnostics.finish_cycle(target_now, now, port.now_ns());
+                diagnostics.finish_cycle(
+                    target_now,
+                    wakeup,
+                    if cli.paced {
+                        host_time()?
+                    } else {
+                        port.now_ns()
+                    },
+                );
+            }
+            #[cfg(unix)]
+            if let Some(supervisor) = &mut supervisor {
+                supervisor
+                    .send_state(&procbuf)
+                    .map_err(|e| format!("ROS state: {e}"))?;
             }
             if matches!(
                 port,
@@ -858,6 +1062,9 @@ fn run_product<
             shutdown_cycles += 1;
             let next_tick = executed_cycles + shutdown_cycles;
             let target_now = cycle_target(origin, period, next_tick)?;
+            if cli.paced {
+                realtime::sleep_until(target_now).map_err(|e| format!("host pacing: {e}"))?;
+            }
             port.advance_to(target_now)
                 .map_err(|e| format!("shutdown clock advance: {e:?}"))?;
             let now = port.now_ns();
@@ -868,6 +1075,11 @@ fn run_product<
                 result
             }
             .map_err(|e| format!("bounded shutdown failed: {e:?}"))?;
+            #[cfg(unix)]
+            if let Some(supervisor) = &mut supervisor {
+                // Observers cannot block the stop loop.
+                let _ = supervisor.send_state(&procbuf);
+            }
             if status == MasterShutdownStatus::Settled {
                 settled = true;
                 break;
@@ -879,6 +1091,11 @@ fn run_product<
 
         Ok(())
     })();
+    if let Some(guard) = rt_guard {
+        guard
+            .finish()
+            .map_err(|e| format!("restore scheduling policy: {e}"))?;
+    }
     let result = match (cyclic, shutdown) {
         (Ok(()), Ok(())) => port.verify(),
         (Err(first), Err(stop)) => Err(format!("{first}; shutdown: {stop}")),
@@ -886,12 +1103,26 @@ fn run_product<
     };
 
     if let Some(dir) = &cli.output_dir {
-        let report = diagnostics.export(
+        let mut report = diagnostics.export(
             &runtime,
             port.now_ns(),
             backend,
             result.as_ref().err().map(String::as_str),
         );
+        #[cfg(unix)]
+        if cli.ros.is_some() {
+            report["ros2"] = serde_json::json!({"commands_enabled":cli.ros_commands,
+                "last_command_sequence": last_sequence});
+        }
+        report["scheduling"] = serde_json::json!({
+            "paced": cli.paced, "preempt_rt": preempt_rt, "verified_policy": cli.rt,
+            "timing_clock": if cli.paced || cli.backend == BackendChoice::Raw { "host_monotonic" } else { "virtual" },
+            "primary_interface": cli.iface, "backup_interface": cli.backup_iface,
+        });
+        #[cfg(target_os = "linux")]
+        if let RuntimePort::Raw(p) = &port {
+            report["redundancy"] = p.port.diagnostics();
+        }
         if let Err(err) = fs::create_dir_all(dir).and_then(|_| {
             fs::write(
                 dir.join("diagnostics.json"),
@@ -1021,6 +1252,9 @@ fn main() {
         }
         ProductChoice::DualAxis => {
             run_product::<3, 2, 2, 16, 64>(&dual_axis_product::PRODUCT_CONFIG, &cli)
+        }
+        ProductChoice::MixedVendor => {
+            run_product::<3, 2, 2, 16, 64>(&mixed_vendor_product::PRODUCT_CONFIG, &cli)
         }
         ProductChoice::Bound => run_product::<
             _,

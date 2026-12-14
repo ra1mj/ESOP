@@ -19,6 +19,7 @@ members = [
     "crates/esop-master",
     "crates/esop-cfggen",
     "crates/esop-cli",
+    "integrations/ros2/esop-ros2-supervisor",
 ]
 
 [workspace.package]

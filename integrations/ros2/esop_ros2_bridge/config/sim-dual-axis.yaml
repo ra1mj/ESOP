@@ -1,0 +1,20 @@
+esop_bridge:
+  ros__parameters:
+    local_socket: /tmp/ros.sock
+    peer_socket: /tmp/esop.sock
+    robot_id: esop
+    numeric_robot_id: 58626
+    layout_hash: "0xf6f9d227084b3edf"
+    state_source_id: 17
+    command_source_id: 1
+    authority: 1
+    policy_version: 1
+    max_state_age_ms: 50
+    command_ttl_ms: 50
+    enable_commands: false
+    joint_names: ["left_joint", "right_joint"]
+    min_position: [-3.141592653589793, -3.141592653589793]
+    max_position: [3.141592653589793, 3.141592653589793]
+    max_velocity: [10.0, 10.0]
+    max_torque: [100.0, 100.0]
+    max_step: [0.02, 0.02]

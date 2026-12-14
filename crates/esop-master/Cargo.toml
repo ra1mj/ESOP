@@ -21,6 +21,11 @@ serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
+esop-ros2-supervisor = { path = "../../integrations/ros2/esop-ros2-supervisor" }
+
+[target.'cfg(unix)'.dev-dependencies]
+esop-ipc = { path = "../esop-ipc", features = ["payloads"] }
+esop-proto = { path = "../esop-proto" }
 
 [[bin]]
 name = "esop-master"

@@ -794,11 +794,14 @@ dependencies = [
  "esop-ethercat-core",
  "esop-ethercat-linux-port",
  "esop-ethercat-sim",
+ "esop-ipc",
  "esop-lifecycle-guard",
  "esop-master-runtime",
  "esop-procbuf",
  "esop-product-config",
  "esop-profile-cia402",
+ "esop-proto",
+ "esop-ros2-supervisor",
  "libc",
  "serde",
  "serde_json",
@@ -851,6 +854,16 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protoc-bin-vendored",
+]
+
+[[package]]
+name = "esop-ros2-supervisor"
+version = "0.1.0"
+dependencies = [
+ "esop-command-gateway",
+ "esop-ipc",
+ "esop-procbuf",
+ "esop-proto",
 ]
 
 [[package]]

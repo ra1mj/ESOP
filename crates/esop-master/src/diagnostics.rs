@@ -1,5 +1,6 @@
 //! Collect fixed-size records on the cyclic thread. Only format them after the
 //! activated scope ends. A busy monitor must not evict faults with healthy samples.
+use crate::realtime::Distribution;
 use esop_ethercat_core::{
     CoeEmergencyEvent, EventCode, EventRecord, EventSeverity, ExplicitRecoveryDiagnosticEvent,
     SlaveMonitorEvent, SlaveMonitorEventKind,
@@ -136,6 +137,12 @@ pub struct RunDiagnostics {
     output: OutputStats,
     domains: Vec<DomainStats>,
     timing: Timing,
+    #[serde(skip)]
+    wakeup: Distribution,
+    #[serde(skip)]
+    completion: Distribution,
+    #[serde(skip)]
+    execution: Distribution,
     dc_locked_cycles: u64,
     dc_receive_errors: u64,
     peak_abs_reference_offset_ns: u64,
@@ -174,6 +181,9 @@ impl RunDiagnostics {
                 deadline_ns,
                 ..Timing::default()
             },
+            wakeup: Distribution::new(),
+            completion: Distribution::new(),
+            execution: Distribution::new(),
             dc_locked_cycles: 0,
             dc_receive_errors: 0,
             peak_abs_reference_offset_ns: 0,
@@ -317,6 +327,9 @@ impl RunDiagnostics {
 
     pub fn finish_cycle(&mut self, target: u64, start: u64, end: u64) {
         self.timing.observe(self.cycles, target, start, end);
+        self.wakeup.record(start.saturating_sub(target));
+        self.completion.record(end.saturating_sub(target));
+        self.execution.record(end.saturating_sub(start));
     }
 
     /// Non-realtime export. The aggregate covers regular cycles. Final state
@@ -336,6 +349,32 @@ impl RunDiagnostics {
     ) -> Value {
         let snap = runtime.snapshot();
         let dc = runtime.dc();
+        let identity: Vec<_> = runtime
+            .startup()
+            .records()
+            .iter()
+            .map(|s| {
+                json!({
+                    "position": s.position, "station_address": s.station_address,
+                    "vendor_id": s.identity.vendor_id, "product_code": s.identity.product_code,
+                    "revision": s.identity.revision, "serial": s.identity.serial,
+                    "online": s.online, "configured": s.configured,
+                })
+            })
+            .collect();
+        let age_limit = runtime
+            .product()
+            .metadata
+            .base_period_ns
+            .saturating_mul((S as u64 * 24 + 32).max(64));
+        let segment = runtime.startup().dc_topology().and_then(|topology| {
+            esop_ethercat_core::locate_link_fault(
+                topology,
+                runtime.monitor_snapshots(),
+                now_ns,
+                age_limit,
+            )
+        });
         let stations: Vec<_> = runtime.monitor_snapshots().iter().map(|s| json!({
             "position": s.position, "station_address": s.station_address,
             "known": s.known, "sample_sequence": s.sample_sequence, "age_ns": s.age_ns(now_ns),
@@ -348,6 +387,15 @@ impl RunDiagnostics {
             "backend": backend, "clock": if backend == "raw" { "host_monotonic" } else { "virtual" },
             "hardware_qualified": false, "cycle_error": error,
             "cyclic": self,
+            "startup_identity": identity,
+            "host_or_virtual_latency": {
+                "wakeup_lateness": self.wakeup.json(), "completion_from_target": self.completion.json(),
+                "execution": self.execution.json(),
+            },
+            "suspected_link": segment.map(|edge| json!({
+                "upstream_position":edge.upstream_position,"upstream_port":edge.upstream_port,
+                "downstream_position":edge.downstream_position,"downstream_port":edge.downstream_port,
+            })),
             "final_state": {
                 "cycle": snap.cycle, "lifecycle": format!("{:?}", snap.lifecycle_state),
                 "first_fault_code": runtime.guard().first_fault_code(),
