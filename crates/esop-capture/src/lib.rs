@@ -4,6 +4,7 @@
 //! continuous wire hashing and datagram round-trip observations for evidence runs.
 #![forbid(unsafe_code)]
 mod paths;
+pub mod pcapng;
 pub use paths::same_path;
 
 use esop_ethercat_core::{
