@@ -111,3 +111,5 @@ cargo run --locked -q -p esop-cfggen -- check-probe \
 后续实机运行需要把该产品接入周期所有者；探测工具本身不执行这些运动步骤。
 物理 DC 精度、目标 jitter/WCET、实物长稳和功能安全继续单独验收，参见
 [软件主站手册](esop-linux-software-master.md)。
+
+不同厂商的驱动与独立 IO 已具备完整产品配置后，按[禁止运动台架流程](hil-bench.md)采集实时调度、站点身份与独立 SYNC0 边沿证据。

@@ -18,6 +18,8 @@ ESOP 是面向机器人与机器控制的 Rust 实时控制运行时。它以固
 | 时钟与运动 | DC 拓扑发现、时钟偏移与 SYNC0/SYNC1 编程、`0x092c` 同步窗监控及显式禁用 DC 支持；CiA 402 CSP/CSV/CST 模式、使能防跳变与受控停机 |
 | 生命周期 | Motion permit、命令时效、AL/DL 新鲜度检查、逐轴停机确认、显式 `0x0080` 维护故障复位和显式重新准入 |
 | 仿真与回放 | 独立 `no_std` 虚拟 ESC/总线、故障注入、绑定产品与场景的有界 classic PCAP 捕获、精确回放与首个差异字节定位 |
+| 主机时序与冗余 | Linux 绝对定时、可选 PREEMPT_RT 严格模式、同向双口单活动切换、链路故障定位及显式恢复 |
+| 机器人接入 | ROS 2 Jazzy 关节反馈与单点 CSP 仿真控制，NUCLEO-H743ZI 和 HPM6750EVK2 的裸机端口与只读探测示例 |
 | 监督与诊断 | ProcBuf ABI v7、Protobuf v1、Unix 域数据报 IPC、Zenoh 网关、只读诊断 CLI（`esop`），以及 Linux CO-RE eBPF 运行时观测与事件归因 |
 
 软件验证与实物资格严格分离。真实从站互操作、物理 DC 精度、目标实时性能及 MCU 板级适配状态见下方[当前边界](#当前边界)与[能力清单](capability_manifest.json)。
@@ -86,6 +88,16 @@ cargo run --locked -p esop-cfggen -- check-probe --backend sim \
 
 两组命令使用不同的虚拟产品。主站的 `dual-axis` 绑定 `sim-r0-r2` 的 CSP 配置，独立探测工具的虚拟设备对应 `sim-dual-axis`。可在[诊断与故障回放指南](docs/esop-linux-software-master.md#周期诊断与故障回放)核对回放结果。离线比对只检查已观测的字段，详见[设备探测与电机适配](docs/motor-bringup.md)。
 
+### 4. 在主机节拍下运行混合厂商仿真
+
+```bash
+cargo run --locked --release -p esop-master -- \
+  --product mixed-vendor --backend sim --paced --cycles 1000 \
+  --dc-window-ns 1000 --inhibit-motion --output-dir build/master/mixed-paced
+```
+
+两套仿真 ESI 使用不同的完整厂商 ID。可在 `diagnostics.json` 中查看启动身份、两组 Domain、时钟与主机耗时。仿真身份只用于回归。真实设备采用独立的[双厂商台架采集与 SYNC0 分析流程](docs/hil-bench.md)。
+
 ## 架构与工作区
 
 ```mermaid
@@ -110,6 +122,7 @@ flowchart TB
 | 产品配置与激活 | [cfggen](crates/esop-cfggen)、[product-config](crates/esop-product-config)、[产品示例](config/examples) |
 | 跨层数据与协议 | [procbuf](crates/esop-procbuf)、[ipc](crates/esop-ipc)、[proto](crates/esop-proto) |
 | 网关与只读诊断 | [command-gateway](crates/esop-command-gateway)、[zenoh-gateway](crates/esop-zenoh-gateway)、[cli](crates/esop-cli) |
+| 设备与机器人接入 | [MCU 板级工程](ports/mcu)、[ROS 2 桥与监督端](integrations/ros2) |
 | 运行时观测 | [ebpf-agent](crates/esop-ebpf-agent)、[ebpf-runtime](crates/esop-ebpf-runtime)、[BPF 程序](bpf) |
 
 ## 测试与证据
@@ -123,7 +136,9 @@ make ci
 | 命令 | 用途 |
 | --- | --- |
 | `make test-portable` | macOS / Linux 的工作区测试、Clippy 和仿真探测比对，排除 Linux 专用的 eBPF 加载器 |
-| `make test-master-software` | 7 套产品配置一致性、跨 2 次 16 位周期编号回绕、三运动模式、Q1/Q2/Q4、故障、精确回放及报告导入 |
+| `make test-master-software` | 8 套产品配置一致性、跨 2 次 16 位周期编号回绕、三运动模式、Q1/Q2/Q4、故障、精确回放及报告导入 |
+| `make test-mcu` | MCU 端口主机测试及 ARM、RISC-V 探测库交叉构建，见[板级工程](docs/mcu-ports.md) |
+| `make test-preempt-rt` | 在 Linux x86_64 主机启动隔离的 Debian RT 客体，执行禁止运动的混合总线仿真 |
 | `make test-master-soak` | Q4 的 360 万个 1 ms 周期（1 小时虚拟总线时间） |
 | `make ci` | 格式、Workspace 检查与测试、Clippy、release 构建、`no_std`、配置、协议与资格证据门禁 |
 | `make test-zenoh` | 真实 loopback router 集成测试（需安装指定版本 `zenohd`） |
@@ -137,13 +152,15 @@ make ci
 准备接入实际电机时，先参考[设备探测与电机适配指南](docs/motor-bringup.md)执行网卡枚举与无产品绑定的总线身份探测。
 
 - Linux `raw` 后端要求物理网络匹配编译期生成产品配置，且始终禁止运动使能；它仅作开发与 HIL 入口。
-- 可选邮箱协议（FoE/SoE/EoE）、双口环网冗余、ROS 2 节点及 STM32/HPMicro 板级端口不在当前交付范围内。
+- 双口模式要求两条等价的同向路径，暂不支持反向环网分段合并。ROS 2 命令只接入显式启用的仿真。MCU 示例为只读探测固件。可选邮箱协议 FoE、SoE、EoE 尚未实现。
 - 真实驱动与 IO 互操作、物理 DC 精度、目标平台 jitter/WCET、实物长稳及功能安全认证仍需独立完成；具体声明以[能力清单](capability_manifest.json)和[已知限制](qualification/KNOWN_LIMITATIONS.md)为准。
 
 ## 文档导航
 
 | 主题 | 文档 |
 | --- | --- |
+| 实时与台架 | [PREEMPT_RT 与双厂商验证](docs/hil-bench.md)、[双口切换与断线定位](docs/ethercat-redundancy.md) |
+| 嵌入式与机器人 | [STM32H7 和 HPMicro](docs/mcu-ports.md)、[ROS 2 Jazzy](docs/ros2.md) |
 | 选型和源码对照 | [KickCAT、EtherCrab 与 ESOP](docs/ethercat-stack-comparison.md) |
 | 总体架构与边界 | [系统架构与设计基线](docs/architecture.md) |
 | 主站运行与电机接入 | [Linux 软件主站](docs/esop-linux-software-master.md)、[设备探测与电机适配](docs/motor-bringup.md) |

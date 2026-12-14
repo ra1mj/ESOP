@@ -12,13 +12,13 @@
 | 周期所有权 | 应用负责安排发送、读取与回调 | 执行器调度异步任务，TX/RX 可以独立驱动 | 调用方按周期驱动 `MasterRuntime`，监督、网络与控制分离 |
 | 过程数据 | 可按数据报处理有效部分，需定义异常帧的使用规则 | 组级 PDI，按帧处理分片并返回累计 WKC | 每个 Domain 逐段验证，同一代全部通过才提交，慢速 Domain 仅在到期拍计数 |
 | DC | 主站同步标为实验性，从站侧尚未实现 | 有拓扑延迟测量、启动补偿和周期同步 | FRMW 参考时钟、可选 BRD 同步窗、明确的无 DC 模式。物理精度待测 |
-| 冗余与端口 | 双口线缆冗余、可选 Linux AF_XDP | 可替换收发任务，支持无分配的嵌入式异步使用 | Linux AF_PACKET 开发端口、仿真和回放，无双口冗余与板级量产验证 |
+| 冗余与端口 | 双口线缆冗余、可选 Linux AF_XDP | 可替换收发任务，支持无分配的嵌入式异步使用 | Linux AF_PACKET、同向单活动双口、仿真与回放、两种 MCU 移植，实机验证待完成 |
 | 驱动集成 | 通用总线能力，运动准入策略由产品定义 | 有基础 CiA 402 支持，高层伺服控制 API 仍在计划中 | 产品配置生成、CSP/CSV/CST、命令时效、确认停止和显式重新准入 |
 | 许可标识 | [CeCILL-C](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/LICENSE) | [MIT OR Apache-2.0](https://github.com/ethercrab-rs/ethercrab/blob/3d18fd3a4a2808fd4cd3c7bcb96ef5fb34c6311f/Cargo.toml#L1-L12) | [MIT](../LICENSE) |
 
 ## KickCAT 的优势与代价
 
-**冗余链路需要明确的收包预算。** [Link 的收包过程](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/lib/master/src/Link.cc#L111-L181)按待收帧数限制旧帧或失配帧引发的额外读取。另一条路径已经成功的响应也不会被重复包降级。结合[双口处理](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/lib/master/src/Link.cc#L382-L472)，这比简单地为同一帧调用两次发送更有参考价值。ESOP 本轮只收紧了单口 DMA 的工作预算，双口合并、断线位置和恢复仍需单独设计。
+**冗余链路需要明确的收包预算。** [Link 的收包过程](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/lib/master/src/Link.cc#L111-L181)按待收帧数限制旧帧或失配帧引发的额外读取。另一条路径已经成功的响应也不会被重复包降级。结合[双口处理](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/lib/master/src/Link.cc#L382-L472)，这比简单地为同一帧调用两次发送更有参考价值。ESOP 对 DMA 描述符设定了硬上限，并实现[同向单活动主备切换、候选断点和显式恢复](ethercat-redundancy.md)。双向环网的分段合并仍需单独设计。
 
 **错误数据能否消费取决于产品。** 在 [LRD 路径](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/lib/master/src/Bus.cc#L869-L900)中，输入先写入过程映像，随后报告 WKC 异常。这样可以保留部分从站的信息。若多个关节必须使用同一代反馈，应用就要另设有效性和发布边界。[LRW 路径](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/lib/master/src/Bus.cc#L948-L984)处理顺序不同，不能把 LRD 的结论推广到所有读写命令。
 

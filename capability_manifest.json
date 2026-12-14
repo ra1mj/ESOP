@@ -611,22 +611,32 @@
     },
     {
       "id": "stm32_hpmicro_ports",
-      "status": "planned",
-      "scope": "STM32 and HPMicro vendor MAC/DMA ports",
+      "status": "development_hil",
+      "scope": "Allocation-free polling MAC ports for NUCLEO-H743ZI and HPM6750EVK2, with ARM Flash and RISC-V RAM/XIP probe builds",
       "evidence": [
-        "crates/esop-ethercat-core/src/port.rs",
-        "docs/architecture.md"
+        "ports/mcu/src/lib.rs",
+        "ports/mcu/boards/nucleo_h743zi.c",
+        "ports/mcu/boards/hpm6750evk2.c",
+        "ports/mcu/examples/bus_probe.rs",
+        "ports/mcu/tests/port.rs",
+        "ports/mcu/checks/verify-sdk.sh",
+        "ports/mcu/checks/image.py",
+        "docs/mcu-ports.md"
       ],
-      "limitation": "No vendor HAL, board bring-up or target hardware evidence is included"
+      "limitation": "SDK cross-builds and link checks only. Device boot, PHY, DMA coherency, cyclic performance and hardware qualification remain open."
     },
     {
       "id": "real_slave_interoperability",
-      "status": "planned",
-      "scope": "Real EtherCAT slave and two-vendor CiA 402 interoperability",
+      "status": "development_hil",
+      "scope": "Mixed-vendor virtual SII/CoE checks plus a Linux inhibited acquisition workflow and independent SYNC0 edge analysis",
       "evidence": [
-        "docs/architecture.md"
+        "crates/esop-master-runtime/tests/mixed_vendor.rs",
+        "config/examples/sim-mixed-vendor/product.json",
+        "scripts/hil_bench.py",
+        "scripts/tests/test_hil_bench.py",
+        "docs/hil-bench.md"
       ],
-      "limitation": "Simulator and unit tests do not establish real-device interoperability"
+      "limitation": "Physical drives and instrument traces have not been tested. The simulated vendors exercise separate identity catalogs on the same device model."
     },
     {
       "id": "ethercat_wire_compatibility",
@@ -699,7 +709,7 @@
         "qualification/software_master_soak.json",
         "docs/esop-linux-software-master.md"
       ],
-      "limitation": "Raw mode remains inhibited development/HIL entry; software scenarios and virtual-time soak cannot qualify real hardware, target jitter/WCET or deferred MCU ports"
+      "limitation": "Raw mode remains inhibited development/HIL entry; software scenarios and virtual-time soak cannot qualify real hardware, target jitter/WCET or MCU targets"
     },
     {
       "id": "ethercat_hardware_discovery_probe",
@@ -745,6 +755,46 @@
         "docs/esop-linux-software-master.md"
       ],
       "limitation": "Software simulation and deterministic PCAP replay do not qualify physical slave interoperability, wire DC precision, target-board jitter/WCET, optional FoE/SoE/EoE/redundancy protocols, or functional safety; raw interfaces remain motion-inhibited by default and hardware_qualified stays false"
+    },
+    {
+      "id": "ethercat_single_active_redundancy",
+      "status": "development_hil",
+      "scope": "Bounded primary to backup handover without write replay, response correlation, explicit recovery and topology-based fault location",
+      "evidence": [
+        "crates/esop-ethercat-core/src/redundancy.rs",
+        "crates/esop-ethercat-core/tests/redundancy.rs",
+        "crates/esop-ethercat-sim/tests/redundancy.rs",
+        "crates/esop-master/src/raw.rs",
+        "docs/ethercat-redundancy.md"
+      ],
+      "limitation": "Requires independently isolated paths in the same device order with preserved source MAC. No split-ring merging or physical handover qualification."
+    },
+    {
+      "id": "linux_rt_scheduling",
+      "status": "development_hil",
+      "scope": "Absolute wakeups on Linux, optional PREEMPT_RT with verified CPU binding, locked memory and FIFO policy, plus bounded latency distributions",
+      "evidence": [
+        "crates/esop-master/src/realtime.rs",
+        "crates/esop-master/src/diagnostics.rs",
+        "scripts/test-preempt-rt.sh",
+        ".github/workflows/preempt-rt.yml",
+        "docs/hil-bench.md"
+      ],
+      "limitation": "Guest checks cover software and scheduling policy. Host timing and target WCET need independent evaluation."
+    },
+    {
+      "id": "ros2_jazzy_paced_sim",
+      "status": "implemented",
+      "scope": "ROS 2 Jazzy JointState publication and opt-in single-point CSP setpoints over supervised Unix datagrams for paced simulation",
+      "evidence": [
+        "integrations/ros2/esop_ros2_bridge/esop_ros2_bridge/node.py",
+        "integrations/ros2/esop-ros2-supervisor/src/lib.rs",
+        "crates/esop-master/src/ros.rs",
+        "integrations/ros2/esop_ros2_bridge/test/check_paced_master.py",
+        ".github/workflows/ros2.yml",
+        "docs/ros2.md"
+      ],
+      "limitation": "Commands require current simulated permits. No real-drive authority, trajectory interpolation or ros2_control hardware plugin."
     }
   ]
 }

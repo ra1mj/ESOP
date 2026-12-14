@@ -33,6 +33,13 @@ cargo run --release -p esop-master -- \
 
 通过环境变量 `ESOP_MASTER_PRODUCT_RS=/abs/path/to/esop_product_config.rs` 编译 `esop-master` 时，`--product bound`（并自动作为默认产品）会静态编译挂载该自定义 `esop-cfggen` 产物。`--continuous` 模式持续运行直至收到 `SIGINT`/`SIGTERM`（或达到可选 `--max-cycles`），随后撤销命令有效性与运动许可并在 `--shutdown-timeout-ms` 期限内完成受控停机闭环。`--backend raw --iface <NIC>` 在物理网口上始终强制抑制运动使能。
 
+### 物理端口与主机节拍
+
+- [PREEMPT_RT、双厂商实机核对与外部 SYNC0 导入](hil-bench.md)介绍 `--paced` 和 `--rt-cpu`、`--rt-priority`。虚拟设备只在配置完成且无待收帧时对齐主机时间，保持 PDO 看门狗的累计年龄。
+- [双口主备与链路定位](ethercat-redundancy.md)说明 `--backup-iface` 的布线约束及报文所有权。
+- [ROS 2 Jazzy 接口](ros2.md)仅在 `--paced` 仿真启用，须分别配置本地端点与对端。外部指令默认关闭。
+- `--product mixed-vendor` 使用两套仿真 ESI 和一个 IO，覆盖厂商 ID 高位、身份错序、SDO 核验与跨 Domain 的反馈复制。完整读写 Domain 的复制计划以全部分段 WKC 为准，纯输入计划仍以输入 WKC 为准。此修复会改变旧版无效复制时的发送字节。旧 PCAP 文件格式仍然可读，但这类旧记录应在原提交上回放。
+
 ### 周期诊断与故障回放
 
 ```bash
@@ -67,7 +74,7 @@ PYTHON
 | `cyclic.receive` | 已完成常规周期的接收报告，含 WKC 不符、超时、损坏、未匹配、预算耗尽和端口错误。TX 前清理的过期请求另见 wire 事件 |
 | `cyclic.output` | 区分主动发送、受控停机、辅助帧、最终发送、状态和事件发布失败。一次周期可触发多个计数 |
 | `cyclic.domains` | 每个 Domain 仅在调度到期时计数。WKC 是该 Domain 读写段的总和，提交条件还包括逐段校验。首次失效拍和最长输入年龄用于定位陈旧数据 |
-| `cyclic.timing` | 以计划唤醒时刻为基准统计唤醒迟到和周期完成耗时，达到产品截止时间即计为超期。运行时内部的分阶段检查以实际入拍时间为基准。仿真和回放采用虚拟时钟，不能测量主机抖动 |
+| `cyclic.timing` | 以计划唤醒时刻为基准统计唤醒迟到和周期完成耗时，达到产品截止时间即计为超期。运行时分阶段检查也使用计划截止时间。普通仿真和回放采用虚拟时钟，`--paced` 可单独测量主机唤醒与执行时间 |
 | `first_wire_error`、`recent_events` | 固定保留首个 Error/Fault 级别的 wire 事件和最近 64 条记录。事件按队列排空顺序排列，跨队列关联应看时间戳。正常 AL/DL 采样只计数 |
 | `event_counts`、`queue_losses` | 同时覆盖停机步骤。区分历史窗口覆盖、源队列溢出和 Emergency 转发溢出 |
 | `final_state`、`cycle_error` | 停机尝试后的门禁状态、各站最后一对 AL/DL 观测和年龄、同步窗统计。周期、停机或回放收尾发生错误时保留原因。启动前错误由 stderr 报告 |
@@ -133,7 +140,7 @@ python3 scripts/import-performance-measurements.py \
 
 ```bash
 make test-portable         # Unix 上的测试与 Clippy，排除 Linux 专用 eBPF 加载器
-make test-master-software  # 131080 拍跨两次代号回绕、7 套生成配置一致性、三模式、Q1/Q2/Q4、六类故障、精确回放与报告导入
+make test-master-software  # 131080 拍跨两次代号回绕、8 套生成配置一致性、三模式、Q1/Q2/Q4、六类故障、精确回放与报告导入
 make test-master-soak      # Q4 的 3,600,000 个 1 ms 周期（1 小时虚拟总线时间）
 make r2-release-gate       # 发布门禁（要求真实硬件 qualified 证据，当前未认证基线应拒绝通过）
 ```
@@ -144,4 +151,4 @@ make r2-release-gate       # 发布门禁（要求真实硬件 qualified 证据�
 
 `make test-master-soak` 在 `build/r0-r2/soak/` 生成 `performance.json` 与 `software_master_soak.json`。导出器交叉核对运行提交、冻结配置、拓扑、完整计数、SDO 余额、PCAP 文件哈希和前缀长度。它不会自动覆盖版本库中的证据。使用自定义 `SOAK_CYCLES` 时，报告记录实际虚拟时长，短跑也须完成工作负载和停止验证。
 
-版本库内本次 Q4 记录绑定到 `f9b972a`，共观测 22,084,638 帧，保留前 100,000 帧。35,528 个 SDO 请求中完成 35,520 个，结束时仍有 8 个在途，无失败。主机 fast path 的 P99 桶上界约为 93 μs，最大值约为 66.18 ms，超过 1 ms 目标周期。虚拟总线按给定时间推进，本次仿真中的零超期记录无法证明宿主具备硬实时能力。这些主机耗时仅反映本次开发机负载，不用于不同协议栈排名。
+版本库内本次 Q4 记录绑定到 `ed69b9a`，共观测 22,084,638 帧，保留前 100,000 帧。35,528 个 SDO 请求中完成 35,520 个，结束时仍有 8 个在途，无失败。主机 fast path 的 P99 桶上界约为 105 μs，最大值约为 109.19 ms，超过 1 ms 目标周期。虚拟总线按给定时间推进，本次仿真中的零超期记录无法证明宿主具备硬实时能力。这些主机耗时仅反映本次开发机负载，不用于不同协议栈排名。
