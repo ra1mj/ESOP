@@ -11,3 +11,4 @@ esop-command-gateway = { path = "../../../crates/esop-command-gateway" }
 esop-ipc = { path = "../../../crates/esop-ipc", features = ["payloads"] }
 esop-procbuf = { path = "../../../crates/esop-procbuf" }
 esop-proto = { path = "../../../crates/esop-proto" }
+libc = "0.2.189"

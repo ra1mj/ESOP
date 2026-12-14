@@ -62,7 +62,8 @@ class EsopBridge(Node):
                 newest = None
                 self.bridge.invalidate()
                 self.get_logger().warning(f"ESOP state rejected: {exc}", throttle_duration_sec=1.0)
-                return False
+                if isinstance(exc, OSError):
+                    return False
         else:
             self.bridge.invalidate()
             return False

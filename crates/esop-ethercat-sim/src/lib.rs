@@ -102,6 +102,23 @@ impl<const SLAVES: usize, const RX: usize> VirtualBus<SLAVES, RX> {
         Ok(bus)
     }
 
+    /// Move the simulator epoch forward at an idle configuration barrier.
+    /// No device time elapses. Never use this for a missed cyclic deadline.
+    /// A queued frame can contain absolute timestamps and prevents rebasing.
+    pub fn rebase_idle(&mut self, new_ns: u64) -> Result<(), SimError> {
+        let delta = new_ns
+            .checked_sub(self.now_ns)
+            .ok_or(SimError::TimeRegression)?;
+        if self.queue.iter().any(|frame| frame.len != 0) {
+            return Err(SimError::InvalidConfiguration);
+        }
+        for slave in &mut self.slaves {
+            slave.shift_epoch(delta);
+        }
+        self.now_ns = new_ns;
+        Ok(())
+    }
+
     pub fn advance_to(&mut self, time_ns: u64) -> Result<(), SimError> {
         if time_ns < self.now_ns {
             return Err(SimError::TimeRegression);

@@ -97,8 +97,22 @@ impl<const A: usize> Window<A> {
             || life.first_blocking_code != 0
             || life.latched_fault_code != 0
             || life.required_gate_mask == 0
-            || life.ready_gate_mask & life.required_gate_mask != life.required_gate_mask
+            || (life.ready_gate_mask
+                & life.qualified_gate_mask
+                & life.valid_gate_mask
+                & life.required_gate_mask)
+                != life.required_gate_mask
             || !op.link_up
+            || !op.dc_locked
+            || op.domains.is_empty()
+            || op.domains.iter().enumerate().any(|(i, d)| {
+                d.domain as usize != i
+                    || !d.valid
+                    || !d.complete
+                    || d.expected_wkc == 0
+                    || d.actual_wkc != d.expected_wkc
+                    || d.consecutive_wkc_mismatches != 0
+            })
             || op.fault_bitmap != 0
             || !matches!(op.al_state, 0 | 8)
             || state.joints.len() != A
@@ -214,6 +228,8 @@ impl<const A: usize> Supervisor<A> {
         match self.endpoint.send(&frame) {
             Ok(_) => Ok(true),
             Err(EndpointError::WouldBlock) => Ok(false),
+            // Darwin reports a full peer queue as ENOBUFS.
+            Err(EndpointError::Io(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => Ok(false),
             Err(EndpointError::PeerUnavailable) => {
                 self.window = None;
                 Ok(false)

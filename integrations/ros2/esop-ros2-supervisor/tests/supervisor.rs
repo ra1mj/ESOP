@@ -55,6 +55,10 @@ fn state(time: u64) -> StatePage<1, 0, 1> {
     page.quality.sequence = time;
     page.quality.cyclic.known_mask = QualityFact::ALL_MASK;
     page.quality.cyclic.good_mask = QualityFact::ALL_MASK;
+    page.quality.domains[0].valid = 1;
+    page.quality.domains[0].complete = 1;
+    page.quality.domains[0].expected_wkc = 1;
+    page.quality.domains[0].actual_wkc = 1;
     page.quality.link_up = 1;
     page.quality.dc_locked = 1;
     page.quality.al_state = 8;
@@ -179,12 +183,13 @@ fn readonly_fault_and_old_queue_after_recovery_cannot_write() {
     assert!(buffer.read_command(102, &mut 0).is_err());
 
     let (buffer, mut supervisor, peer) = setup(true);
-    for t in 100..105 {
+    for t in 100..106 {
         let mut page = state(t);
         match t {
             101 => page.lifecycle.motion_permit = 0,
             102 => page.quality.cyclic.good_mask &= !QualityFact::Wkc.bit(),
             103 => page.lifecycle.latched_fault_code = 1,
+            104 => page.quality.domains[0].actual_wkc = 0,
             _ => {}
         }
         buffer.publish_state(page).unwrap();

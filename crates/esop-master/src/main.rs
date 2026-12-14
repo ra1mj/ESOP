@@ -488,6 +488,7 @@ impl std::fmt::Display for PortBackendError {
 
 trait SimBusModel: EthercatPort<Error = esop_ethercat_sim::SimError> {
     fn advance_to_ns(&mut self, now_ns: u64) -> Result<(), esop_ethercat_sim::SimError>;
+    fn rebase_idle(&mut self, now_ns: u64) -> Result<(), esop_ethercat_sim::SimError>;
     fn inject_wkc(&mut self) -> Result<(), esop_ethercat_sim::SimError>;
     fn into_trace(self: Box<Self>) -> Option<CaptureTrace>;
 }
@@ -497,6 +498,9 @@ impl<const SLAVES: usize> SimBusModel for RecordingPort<VirtualBus<SLAVES>> {
         self.port.advance_to(now_ns)
     }
 
+    fn rebase_idle(&mut self, now_ns: u64) -> Result<(), esop_ethercat_sim::SimError> {
+        self.port.rebase_idle(now_ns)
+    }
     fn inject_wkc(&mut self) -> Result<(), esop_ethercat_sim::SimError> {
         self.port
             .inject(esop_ethercat_sim::Fault::WorkingCounterNextResponse {
@@ -851,7 +855,18 @@ fn run_product<
 
     let startup_wire_actions = startup
         .run_until_ready(&mut port, 120_000, |p, dt| p.advance_by(dt))
-        .map_err(|e| format!("master startup failed: {e:?}"))?;
+        .map_err(|e| {
+            #[cfg(target_os = "linux")]
+            if let RuntimePort::Raw(p) = &port
+                && cli.backup_iface.is_some()
+            {
+                return format!(
+                    "master startup failed: {e:?}, path diagnostics: {}",
+                    p.port.diagnostics()
+                );
+            }
+            format!("master startup failed: {e:?}")
+        })?;
 
     let mut ready = startup
         .finish::<8, 1024, IO, EVENTS, 512, 16>(&procbuf)
@@ -861,15 +876,16 @@ fn run_product<
         .map_err(|e| format!("domain storage build failed: {e:?}"))?;
 
     let period = product.metadata.base_period_ns;
-    let origin = cycle_target(
-        if cli.paced {
-            port.now_ns().max(host_time()?)
-        } else {
-            port.now_ns()
-        },
-        period,
-        1,
-    )?;
+    // Startup is simulated, not wall-clock paced. A slow debug build can
+    // spend many watchdog periods configuring devices. Only align epochs
+    // once, before priming, without inventing a gap in PDO service.
+    if cli.paced
+        && let RuntimePort::Sim { bus, .. } = &mut port
+    {
+        bus.rebase_idle(bus.now_ns().max(host_time()?))
+            .map_err(|e| format!("align simulated clock: {e:?}"))?;
+    }
+    let origin = cycle_target(port.now_ns(), period, 1)?;
     if cli.paced {
         realtime::sleep_until(origin).map_err(|e| e.to_string())?;
     }

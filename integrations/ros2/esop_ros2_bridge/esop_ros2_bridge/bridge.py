@@ -86,6 +86,10 @@ class Endpoint:
         self.local, self.peer = local, peer
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
+            # On Darwin the default receive queue can fit only a few samples.
+            # Bound work in the executor even when several samples arrive at once.
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 * (HEADER.size + MAX_PAYLOAD))
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * (HEADER.size + MAX_PAYLOAD))
             self.sock.setblocking(False)
             self.sock.bind(local)
             self.owner = os.lstat(local)
@@ -192,7 +196,12 @@ class Bridge:
                 and life.motion_permit_current and life.permit_epoch
                 and life.permit_expires_at_ns > now and not life.first_blocking_code
                 and not life.latched_fault_code and life.required_gate_mask
-                and life.ready_gate_mask & life.required_gate_mask == life.required_gate_mask
+                and life.ready_gate_mask & life.valid_gate_mask & life.qualified_gate_mask
+                & life.required_gate_mask == life.required_gate_mask
+                and op.dc_locked and op.domains
+                and all(d.domain == i and d.complete and d.valid and d.expected_wkc > 0
+                        and d.expected_wkc == d.actual_wkc and not d.consecutive_wkc_mismatches
+                        for i, d in enumerate(op.domains))
                 and all(j.actual_mode == 8 and not j.drive_error_code
                         and j.quality & CSP_READY == CSP_READY for j in state.joints)):
             key = (life.permit_epoch, life.transition_sequence)

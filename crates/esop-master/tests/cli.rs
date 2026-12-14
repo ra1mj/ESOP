@@ -344,7 +344,14 @@ fn invalid_options_cannot_start_transport_or_produce_a_success_report() {
 fn paced_sim_records_host_latency_and_separates_the_virtual_bus_clock() {
     let dir = temp_dir("paced");
     let output = Command::new(bin())
-        .args(["--paced", "--cycles", "60", "--output-dir"])
+        .args([
+            "--paced",
+            "--product",
+            "mixed-vendor",
+            "--cycles",
+            "60",
+            "--output-dir",
+        ])
         .arg(&dir)
         .output()
         .unwrap();
@@ -357,6 +364,9 @@ fn paced_sim_records_host_latency_and_separates_the_virtual_bus_clock() {
     assert_eq!(report["clock"], "virtual");
     assert_eq!(report["scheduling"]["timing_clock"], "host_monotonic");
     assert_eq!(report["startup_identity"][0]["serial"], 1);
+    assert_eq!(report["startup_identity"][1]["vendor_id"], 0x5a17_e500u32);
+    assert_eq!(report["cyclic"]["receive"]["wkc_mismatches"], 0);
+    assert_eq!(report["cyclic"]["domains"][0]["committed_cycles"], 60);
     let latency = &report["host_or_virtual_latency"]["completion_from_target"];
     assert_eq!(latency["samples"], 60);
     assert!(latency["max_ns"].as_u64().unwrap() > 0);

@@ -55,7 +55,8 @@ def test_bad_envelope_or_crc_closes_command_window(offset):
 
 
 @pytest.mark.parametrize("case", ["fault", "expired", "new_boot", "missing", "wkc", "stale",
-                                  "replayed", "nan", "wrong_axis", "wrong_robot", "bad_mode"])
+                                  "replayed", "nan", "wrong_axis", "wrong_robot", "bad_mode",
+                                  "domain", "dc", "gate"])
 def test_state_rejections_and_no_command_replay_after_recovery(case):
     bridge = active()
     sample = state(105, 2)
@@ -77,9 +78,15 @@ def test_state_rejections_and_no_command_replay_after_recovery(case):
         sample.joints[0].axis = 1
     elif case == "wrong_robot":
         sample.robot_id = "other"
+    elif case == "domain":
+        sample.operational.domains[0].actual_wkc = 0
+    elif case == "dc":
+        sample.operational.dc_locked = False
+    elif case == "gate":
+        sample.lifecycle.valid_gate_mask = 0
     elif case == "bad_mode":
         sample.joints[0].actual_mode = 9
-    if case in {"fault", "expired", "missing", "bad_mode"}:
+    if case in {"fault", "expired", "missing", "bad_mode", "domain", "dc", "gate"}:
         bridge.observe(packet(sample), 110, 110)
     else:
         with pytest.raises(ValueError):

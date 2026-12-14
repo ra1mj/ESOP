@@ -864,6 +864,7 @@ dependencies = [
  "esop-ipc",
  "esop-procbuf",
  "esop-proto",
+ "libc",
 ]
 
 [[package]]

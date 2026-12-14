@@ -796,6 +796,12 @@ impl Esc {
         false
     }
 
+    pub(crate) fn shift_epoch(&mut self, delta: u64) {
+        // The last PDO is never newer than the previous bus clock. Preserve
+        // its exact age, even when it was already close to watchdog expiry.
+        self.last_pdo_ns += delta;
+    }
+
     pub(crate) fn tick(&mut self, now: u64, elapsed: u64) {
         if !self.online {
             return;

@@ -15,6 +15,7 @@ def state(time=100, seq=1):
     msg.operational.link_up = True
     msg.operational.al_state = 8
     msg.operational.dc_locked = True
+    msg.operational.domains.add(domain=0, valid=True, complete=True, expected_wkc=1, actual_wkc=1)
     msg.lifecycle.state = wire.LIFECYCLE_STATE_ACTIVE
     msg.lifecycle.required_gate_mask = 1
     msg.lifecycle.valid_gate_mask = 1

@@ -491,3 +491,23 @@ fn application_uses_standard_coe_mapping_descriptors_after_real_remapping() {
         &[0x34, 0x12, 0, 0, 0x27, 0, 8, 0, 0]
     );
 }
+
+#[test]
+fn epoch_alignment_refuses_queued_datagrams_and_never_advances_devices() {
+    let mut bus = VirtualBus::<3>::new(fixtures::dual_axis_io()).unwrap();
+    bus.advance_to(10).unwrap();
+    bus.tx_submit(&frame(7, 0, 0x130, &[0; 2])).unwrap();
+    assert_eq!(
+        bus.rebase_idle(2_000_000_000),
+        Err(SimError::InvalidConfiguration)
+    );
+    assert_eq!(bus.now_ns(), 10);
+    assert!(matches!(
+        bus.rx_poll(&mut [0; MAX_ETHERNET_FRAME_LEN]),
+        Ok(RxPoll::Frame(_))
+    ));
+    let before = bus.slave(0).unwrap();
+    bus.rebase_idle(2_000_000_000).unwrap();
+    assert_eq!(bus.slave(0).unwrap(), before);
+    assert_eq!(bus.rebase_idle(10), Err(SimError::TimeRegression));
+}
