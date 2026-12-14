@@ -1,0 +1,21 @@
+name: MCU ports
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  bare-metal:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ports/mcu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf,riscv32imafc-unknown-none-elf
+          components: clippy,rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked
+      - run: cargo clippy --locked --lib --tests -- -D warnings
+      - run: cargo build --locked --release --target thumbv7em-none-eabihf --example bus_probe
+      - run: cargo build --locked --release --target riscv32imafc-unknown-none-elf --example bus_probe
