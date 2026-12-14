@@ -10,11 +10,25 @@ CFGGEN_ARTIFACTS := device_inventory.json esop_product_config.h esop_product_con
 SOAK_CYCLES ?= 3600000
 SOAK_CAPTURE_LIMIT ?= 100000
 
+.DEFAULT_GOAL := test-hardware-probe
+
+.PHONY: test-bench-evidence test-mcu test-preempt-rt
+test-bench-evidence:
+	python3 -m unittest discover -s scripts/tests -p 'test_hil_bench.py'
+
+test-mcu:
+	$(CARGO) test --manifest-path ports/mcu/Cargo.toml --locked
+	$(CARGO) build --manifest-path ports/mcu/Cargo.toml --locked --release --example bus_probe --target thumbv7em-none-eabihf
+	$(CARGO) build --manifest-path ports/mcu/Cargo.toml --locked --release --example bus_probe --target riscv32imafc-unknown-none-elf
+
+test-preempt-rt:
+	./scripts/test-preempt-rt.sh
+
 .PHONY: cfggen-master-examples test-master-software test-master-soak test-hardware-probe test-portable
 
 # Hosted tests on Unix without the Linux-only Aya/eBPF loader. Keep the
 # Linux CI gate intact, including the privileged jobs in .github/workflows.
-test-portable: test-hardware-probe
+test-portable: test-hardware-probe test-bench-evidence
 	$(CARGO) test --locked --workspace --exclude esop-ebpf-runtime --all-features --all-targets
 	$(CARGO) clippy --locked --workspace --exclude esop-ebpf-runtime --all-features --all-targets -- -D warnings
 
@@ -198,4 +212,4 @@ zenoh-check:
 setup-rust:
 	$(RUSTUP) target add $(RUST_TARGET)
 
-ci: fmt-check check test lint release no-std bpf-syntax capability-manifest proto-schema cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification measurement-import-tests zenoh-check test-master-software test-hardware-probe
+ci: fmt-check test-bench-evidence check test lint release no-std bpf-syntax capability-manifest proto-schema cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification measurement-import-tests zenoh-check test-master-software test-hardware-probe

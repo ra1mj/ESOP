@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Acquire and inspect inhibited two-vendor runs without granting R2 qualification."""
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+FILES = ("device_inventory.json", "product_config.json", "probe.json", "comparison.json",
+         "summary.json", "diagnostics.json", "allocations.json")
+SIM_VENDORS = {0xE500, 0x5A17E500}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def load(path):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, f"duplicate JSON key {key}")
+            result[key] = value
+        return result
+
+    require(path.stat().st_size <= 16 * 1024**2, f"{path.name} too large")
+    return json.loads(path.read_bytes(), object_pairs_hook=unique,
+                      parse_constant=lambda s: require(False, f"invalid number {s}"))
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def number(value):
+    return int(value, 0) if isinstance(value, str) else value
+
+
+def setup(directory):
+    inventory, product = (load(directory / name) for name in FILES[:2])
+    require(inventory["schema_version"] == "esop.device-inventory.v1"
+            and product["schema_version"] == "esop.product-config.v2"
+            and inventory["config_sha256"] == product["config_sha256"]
+            and inventory["devices"] == product["slaves"], "inventory/product mismatch")
+    stations = inventory["devices"]
+    axes = {a["slave_position"] for a in product["axes"]}
+    drives = [s for s in stations if s["kind"] == "cia402_drive" and s["position"] in axes]
+    vendors = {number(s["vendor_id"]) for s in drives}
+    require(3 <= len(stations) <= 32 and len(vendors) >= 2
+            and all(number(s["vendor_id"]) not in SIM_VENDORS | {0} for s in stations),
+            "requires two distinct physical drive vendors mapped to axes")
+    require(any(s["kind"] == "ethercat_io" for s in stations), "missing independent EtherCAT IO")
+    require([s["position"] for s in stations] == list(range(len(stations))), "invalid station order")
+    require(all(number(s.get("serial")) for s in drives), "bind drive serials before collection")
+    require(len({(number(s["vendor_id"]), number(s["product_code"]), number(s["serial"]))
+                 for s in drives}) == len(drives), "ambiguous drive serial identity")
+    period = product["cycle"]["base_period_ns"]
+    clocks = [s for s in stations if s["dc"]["required"]]
+    require(all(s in clocks for s in drives), "every tested drive needs DC")
+    require(sum(s["dc"]["reference_clock"] for s in clocks) == 1, "need one reference clock")
+    require(all(s["dc_sync_timing"]["cycle_time0_ns"] == period for s in clocks),
+            "this benchmark requires one SYNC0 edge per base period on every measured device")
+    return product, stations, clocks
+
+
+def check_probe(directory, interface, product, stations):
+    probe, comparison = load(directory / "probe.json"), load(directory / "comparison.json")
+    for data, schema in [(probe, "esop.hardware-probe.v1"), (comparison, "esop.probe-comparison.v1")]:
+        require(data["schema_version"] == schema and data["hardware_qualified"] is False
+                and data["backend"] == "linux_raw" and data["interface"] == interface,
+                "physical inventory source mismatch")
+    require(comparison["matched"] is True and comparison["differences"] == []
+            and comparison["probe_sha256"] == sha(directory / "probe.json")
+            and comparison["config_sha256"] == product["config_sha256"], "inventory comparison failed")
+    require(len(stations) == len(probe["slaves"]) == comparison["expected_slaves"] == comparison["observed_slaves"], "inventory count mismatch")
+    for device, observed in zip(stations, probe["slaves"]):
+        for key in ("position", "station_address", "vendor_id", "product_code", "revision", "serial"):
+            if key != "serial" or number(device[key]):
+                require(number(device[key]) == observed[key], f"probe {key} mismatch")
+        require((observed["dc_system_time"] is not None) == device["dc"]["required"],
+                "unexpected DC responder set")
+    return probe["slaves"]
+
+
+def external_sync(path, run_id, clocks, cycles, period, limit):
+    """Streaming common-timebase SYNC0 capture. Never infer skew from software timestamps."""
+    require(0 < limit < period // 2, "invalid external skew limit")
+    reference = next(c for c in clocks if c["dc"]["reference_clock"])
+    shifts = [s["dc_sync_timing"]["shift_time0_ns"] for s in clocks]
+    ref = clocks.index(reference)
+    peaks = [0] * len(clocks)
+    period_errors = [0] * len(clocks)
+    previous = None
+    count = 0
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        def lines():
+            while raw := stream.readline(4097):
+                require(len(raw) <= 4096, "scope CSV row too long")
+                digest.update(raw)
+                yield raw.decode("ascii")
+        reader = csv.reader(lines(), strict=True)
+        expected = ["run_id", "cycle"] + [f"pos_{c['position']}_ns" for c in clocks]
+        require(next(reader, None) == expected, f"scope columns must be {expected}")
+        for row in reader:
+            count += 1
+            require(count <= cycles and len(row) == len(expected) and row[0] == run_id
+                    and row[1] == str(count), f"scope run or cycle mismatch at row {count}")
+            require(all(t.isdecimal() and len(t) <= 20 for t in row[2:]), "invalid edge time")
+            edges = list(map(int, row[2:]))
+            for i, edge in enumerate(edges):
+                if previous is not None:
+                    error = abs(edge - previous[i] - period)
+                    require(error < period // 2, "missing or duplicated edge")
+                    period_errors[i] = max(period_errors[i], error)
+                residual = (edge - shifts[i]) - (edges[ref] - shifts[ref])
+                peaks[i] = max(peaks[i], abs(residual))
+            previous = edges
+    require(count == cycles, "incomplete external SYNC0 capture")
+    return {"sha256": digest.hexdigest(), "cycles": count, "limit_ns": limit,
+            "reference_position": reference["position"],
+            "within_limit": max(peaks + period_errors) <= limit,
+            "peak_period_error_ns": {str(s["position"]): period_errors[i] for i, s in enumerate(clocks)},
+            "peak_absolute_residual_ns": {str(s["position"]): peaks[i] for i, s in enumerate(clocks)}}
+
+
+def counters(data, keys):
+    require(set(data) == set(keys.split()) and all(type(n) is int and n >= 0 for n in data.values()),
+            "incomplete or invalid counter group")
+    return data
+
+
+def verify_domains(expected, reports, cycles):
+    require(len(expected) == len(reports) and expected, "missing process domains")
+    by_id = {row["id"]: row for row in reports}
+    require(len(by_id) == len(reports), "duplicate Domain ID")
+    valid = True
+    for configured in expected:
+        every, phase = configured["period_ticks"], configured["phase_ticks"]
+        require(0 <= phase < every and configured["id"] in by_id, "invalid Domain schedule")
+        due = 0 if cycles <= phase else 1 + (cycles - 1 - phase) // every
+        actual = by_id[configured["id"]]
+        require(actual["due_cycles"] == due and actual["expected_wkc"] == configured["expected_wkc"],
+                "Domain schedule or WKC contract changed")
+        valid &= (due > 0 and actual["committed_cycles"] == due and actual["wkc_mismatch_cycles"] == 0
+                  and actual["first_invalid_cycle"] is None
+                  and actual["last_actual_wkc"] == configured["expected_wkc"])
+    return valid
+
+
+def inspect(directory, scope):
+    run = load(directory / "acquisition.json")
+    require(run["schema_version"] == "esop.inhibited-bench.v1" and run["hardware_qualified"] is False,
+            "invalid acquisition")
+    require(type(run["cycles"]) is int and type(run["cpu"]) is int and run["cpu"] >= 0
+            and type(run["priority"]) is int and 1 <= run["priority"] <= 99
+            and type(run["window_ns"]) is int and run["interface"] and run["kernel"]
+            and len(run["run_id"]) == 32, "invalid run context")
+    for key, length in (("run_id", 32), ("commit", 40), ("executable_sha256", 64)):
+        value = run[key]
+        require(isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value),
+                f"invalid {key}")
+    require(run["hashes"] == {name: sha(directory / name) for name in FILES}, "artifact hash mismatch")
+    product, stations, clocks = setup(directory)
+    observed = check_probe(directory, run["interface"], product, stations)
+    summary, diag, allocations = (load(directory / name) for name in FILES[4:])
+    for data, schema in [(summary, "esop.master-run.v1"), (diag, "esop.master-diagnostics.v1")]:
+        require(data["schema_version"] == schema and data["backend"] == "raw"
+                and data["config_sha256"] == product["config_sha256"] and data["hardware_qualified"] is False,
+                "raw product or evidence source mismatch")
+    schedule = diag["scheduling"]
+    require(schedule["paced"] is False and schedule["preempt_rt"] is True
+            and schedule["backup_interface"] is None and diag["redundancy"] is None
+            and schedule["primary_interface"] == run["interface"]
+            and schedule["timing_clock"] == "host_monotonic"
+            and schedule["verified_policy"] == {"cpu": run["cpu"], "fifo_priority": run["priority"]},
+            "real-time scheduling policy mismatch")
+    cycles = run["cycles"]
+    period = product["cycle"]["base_period_ns"]
+    require(summary["motion_inhibited"] is True and summary["active_cycles"] == 0
+            and summary["shutdown_settled"] is True and summary["post_activation_zero_allocations"] is True
+            and allocations == {"allocations": 0, "deallocations": 0, "reallocations": 0},
+            "motion inhibition, shutdown or allocator evidence failed")
+    c, final = diag["cyclic"], diag["final_state"]
+    require(cycles >= 1000 and cycles == summary["executed_cycles"] == c["cycles"]
+            and summary["period_ns"] == period and summary["slave_count"] == len(stations)
+            and diag["cycle_error"] is None and len(final["stations"]) == len(observed)
+            and len(diag["startup_identity"]) == len(observed), "incomplete runtime evidence")
+    for probe, startup, station in zip(observed, diag["startup_identity"], final["stations"]):
+        require(startup["online"] is True and startup["configured"] is True and all(startup[k] == probe[k]
+                for k in ("position", "station_address", "vendor_id", "product_code", "revision", "serial")),
+                "live startup identity differs from probe")
+        require(station["known"] is True and station["al_status"] & 0x1f == 8
+                and station["al_code"] == 0 and station["error"] is None
+                and station["station_address"] == probe["station_address"]
+                and 0 <= station["age_ns"] <= period * max(64, 24 * len(stations) + 32),
+                "missing, stale or invalid OP monitoring")
+    window = final["sync_window"]
+    require(window["limit_ns"] == run["window_ns"] and window["samples"] == final["cycle"]
+            and c["peak_sync_window_ns"] is not None, "incomplete DC evidence")
+    counters(c["receive"], "frames bytes datagrams unmatched_datagrams corrupt_frames wkc_mismatches "
+             "timed_out_datagrams consumer_rejections budget_exhausted_cycles link_down_cycles "
+             "transport_errors service_faults post_receive_deadline_misses")
+    counters(c["output"], "active_failures controlled_stop_failures auxiliary_failures transmission_failures "
+             "state_publish_failures event_publish_failures post_tx_deadline_misses post_publication_deadline_misses")
+    counters(diag["queue_losses"], "wire procbuf monitor emergency_forwarding recovery")
+    require(c["timing"]["deadline_ns"] == product["cycle"]["deadline_ns"], "deadline mismatch")
+    require(final["cycle"] == cycles + summary["shutdown_cycles"] and final["dc_enabled"] is True,
+            "invalid final cycle or DC mode")
+    issues = []
+    for key, condition in {
+        "communications": not (c["receive"]["frames"] and c["receive"]["datagrams"]) or any(
+            v for k, v in c["receive"].items() if k not in ("frames", "bytes", "datagrams")),
+        "outputs": any(c["output"].values()),
+        "deadlines": c["timing"]["deadline_misses"] or c["timing"]["max_completion_from_target_ns"] >= product["cycle"]["deadline_ns"],
+        "process_data": not verify_domains(product["domains"], c["domains"], cycles),
+        "dc": (final["dc_locked"] is not True or c["dc_receive_errors"] or window["losses"]
+               or window["missing"] or c["peak_sync_window_ns"] > run["window_ns"]
+               or c["dc_locked_cycles"] < cycles - 2),
+        "diagnostics": (any(diag["queue_losses"].values()) or diag["first_wire_error"] is not None
+                        or final["latched_fault_code"] or diag["suspected_link"] is not None
+                        or diag["event_counts"]["monitor_faults"] or diag["event_counts"]["emergencies"]),
+    }.items():
+        if condition:
+            issues.append(key)
+    latency = diag["host_or_virtual_latency"]
+    for key in ("execution", "completion_from_target", "wakeup_lateness"):
+        series = counters(latency[key], "samples bucket_ns max_ns p50_ns p99_ns p999_ns overflow")
+        require(series["samples"] == cycles and series["bucket_ns"] > 0
+                and series["p50_ns"] <= series["p99_ns"] <= series["p999_ns"] <= series["max_ns"],
+                "invalid timing distribution")
+    require(latency["completion_from_target"]["max_ns"] == c["timing"]["max_completion_from_target_ns"],
+            "inconsistent timing maxima")
+    edges = external_sync(scope, run["run_id"], clocks, cycles, period, run["window_ns"])
+    if not edges["within_limit"]:
+        issues.append("external_dc")
+    return {"run_id": run["run_id"], "hardware_qualified": False, "inhibited_checks_passed": not issues,
+            "issues": issues, "host_latency": latency, "external_dc": edges,
+            "acquisition_sha256": sha(directory / "acquisition.json")}
+
+
+def acquire(args):
+    require(args.execute_inhibited, "explicit --execute-inhibited required for exclusive raw access")
+    require(sys.platform == "linux" and Path("/sys/kernel/realtime").read_text().strip() == "1",
+            "live acquisition requires PREEMPT_RT Linux")
+    require(args.cycles >= 1000 and args.cpu in os.sched_getaffinity(0)
+            and 1 <= args.priority <= 99 and args.interface and not args.interface.startswith("-"),
+            "invalid cycles, interface, CPU or priority")
+    directory = args.directory.resolve()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    product_path = args.product.resolve()
+    def cargo(*params, **kwargs):
+        return subprocess.run(["cargo", *params], cwd=ROOT, check=True, **kwargs)
+    cargo("build", "--release", "--locked", "-p", "esop-cfggen")
+    cargo("build", "--release", "--locked", "-p", "esop-ethercat-linux-port", "--example", "probe")
+    target = Path(json.loads(cargo("metadata", "--format-version", "1", "--no-deps",
+                                   stdout=subprocess.PIPE).stdout)["target_directory"]) / "release"
+    subprocess.run([target / "esop-cfggen", "--input", product_path, "--output", directory / "generated"], check=True)
+    for name in FILES[:2]:
+        (directory / name).write_bytes((directory / "generated" / name).read_bytes())
+    product, stations, clocks = setup(directory)
+    require(0 < args.window_ns < product["cycle"]["base_period_ns"] // 2, "invalid sync window")
+    cargo("build", "--release", "--locked", "-p", "esop-master",
+          env=dict(os.environ, ESOP_MASTER_PRODUCT_RS=str(directory / "generated/esop_product_config.rs")))
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    run_id = uuid.uuid4().hex
+    print(f"SYNC0 capture ID {run_id}, channels {[s['position'] for s in clocks]}", flush=True)
+    prefix = ["sudo", "--"] if args.sudo else []
+    def save(name, cmd):
+        with (directory / name).open("xb") as out:
+            subprocess.run(cmd, check=True, stdout=out)
+    save("probe.json", prefix + [target / "examples/probe", "--backend", "raw", "--iface",
+                                  args.interface, "--assign-stations"])
+    save("comparison.json", [target / "esop-cfggen", "check-probe", "--backend", "raw",
+                              "--input", product_path, "--probe", directory / "probe.json"])
+    check_probe(directory, args.interface, product, stations)
+    binary = target / "esop-master"
+    binary_sha = sha(binary)
+    subprocess.run(prefix + [binary, "--product", "bound", "--backend", "raw", "--inhibit-motion",
+                   "--iface", args.interface, "--rt-cpu", str(args.cpu), "--rt-priority", str(args.priority),
+                   "--cycles", str(args.cycles), "--dc-window-ns", str(args.window_ns),
+                   "--capture-limit", "0", "--output-dir", directory], check=True)
+    require(sha(binary) == binary_sha, "master executable changed during the run")
+    manifest = {"schema_version": "esop.inhibited-bench.v1", "hardware_qualified": False,
+                "run_id": run_id, "commit": commit, "executable_sha256": binary_sha,
+                "kernel": platform.release(), "cpu": args.cpu, "priority": args.priority,
+                "window_ns": args.window_ns, "interface": args.interface, "cycles": args.cycles,
+                "hashes": {name: sha(directory / name) for name in FILES}}
+    (directory / "acquisition.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="operation", required=True)
+    live = commands.add_parser("acquire")
+    live.add_argument("--execute-inhibited", action="store_true")
+    live.add_argument("--sudo", action="store_true", help="use sudo only for probe and raw master")
+    live.add_argument("--product", type=Path, required=True)
+    live.add_argument("--interface", required=True)
+    for name in ("cycles", "cpu", "priority", "window-ns"):
+        live.add_argument("--" + name, type=int, required=True)
+    offline = commands.add_parser("inspect")
+    offline.add_argument("--scope", type=Path, required=True)
+    for command in (live, offline):
+        command.add_argument("--directory", type=Path, required=True)
+    args = cli.parse_args()
+    try:
+        if args.operation == "acquire":
+            acquire(args)
+            return 0
+        result = inspect(args.directory, args.scope)
+        print(json.dumps(result, indent=2))
+        return 0 if result["inhibited_checks_passed"] else 1
+    except (ValueError, OSError, TypeError, KeyError, IndexError, csv.Error, subprocess.CalledProcessError) as error:
+        print(f"bench input or acquisition failed: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
