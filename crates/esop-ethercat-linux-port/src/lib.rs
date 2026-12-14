@@ -121,14 +121,21 @@ impl LinuxRawPort {
         }
 
         let protocol = libc::htons(ETHERCAT_ETHERTYPE);
-        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, protocol as i32) };
+        // Protocol zero keeps the socket silent until bind selects both the
+        // EtherCAT EtherType and one interface. A second path must never see
+        // frames queued from a different interface during initialization.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
 
-        if let Err(error) =
-            set_nonblocking(fd).and_then(|_| bind_to_interface(fd, interface_index, protocol))
-        {
+        if let Err(error) = bind_to_interface(fd, interface_index, protocol) {
             unsafe {
                 libc::close(fd);
             }
@@ -247,9 +254,15 @@ impl EthercatPort for LinuxRawPort {
                 self.fd,
                 destination.as_mut_ptr().cast(),
                 destination.len(),
-                libc::MSG_DONTWAIT,
+                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
             )
         };
+        // AF_PACKET with MSG_TRUNC reports the original size even if the
+        // buffer only holds a prefix. Never parse that prefix as a valid RX.
+        if length > destination.len() as isize {
+            let _ = observation.finish(RawPortRxOutcome::SyscallError as u32);
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         if length >= 0 {
             let _ = observation.finish(RawPortRxOutcome::Frame as u32);
             return Ok(RxPoll::Frame(length as usize));
@@ -287,19 +300,6 @@ impl Drop for LinuxRawPort {
         unsafe {
             libc::close(self.fd);
         }
-    }
-}
-
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
     }
 }
 
