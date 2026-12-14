@@ -111,10 +111,9 @@ impl Fixture {
             "esop_s0",
             if up { "up" } else { "down" },
         ]);
-        check_carrier(
-            self.master.ports_mut().0,
-            if up { LinkState::Up } else { LinkState::Down },
-        );
+        let expected = if up { LinkState::Up } else { LinkState::Down };
+        check_carrier(&mut self.peers[0], expected);
+        check_carrier(self.master.ports_mut().0, expected);
         self.master.refresh_links();
     }
 
@@ -165,8 +164,12 @@ impl EthercatPort for Fixture {
         // crosses the kernel, without making the production rx_poll block.
         wait_readable(peer);
         let mut bytes = [0u8; MTU];
-        let RxPoll::Frame(n) = peer.rx_poll(&mut bytes).unwrap() else {
-            panic!("missing request")
+        let result = peer.rx_poll(&mut bytes).unwrap();
+        let RxPoll::Frame(n) = result else {
+            panic!(
+                "missing request on {active:?}: {result:?}, counts {:?}",
+                self.packets
+            )
         };
         assert_eq!(n, frame.len());
         assert_eq!(&bytes[12..n], &frame[12..]);

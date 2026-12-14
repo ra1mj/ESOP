@@ -190,13 +190,47 @@ impl LinuxRawPort {
             return Err(io::Error::last_os_error());
         }
 
-        let flags = unsafe { request.ifr_ifru.ifru_flags };
-        self.link_state = if flags & 0x0001 != 0 && flags & 0x0040 != 0 {
-            LinkState::Up
-        } else {
-            LinkState::Down
-        };
+        let flags = i32::from(unsafe { request.ifr_ifru.ifru_flags });
+        if flags & libc::IFF_UP == 0 || flags & libc::IFF_RUNNING == 0 {
+            self.link_state = LinkState::Down;
+        } else if self.link_state == LinkState::Down {
+            // NETDEV_DOWN latches ENETDOWN on AF_PACKET sockets even while
+            // the adapter deliberately stops polling that path. Only clear
+            // this historical error after an observed down -> up transition.
+            self.verify_recovery()?;
+            self.link_state = LinkState::Up;
+        }
         Ok(self.link_state)
+    }
+
+    fn verify_recovery(&self) -> io::Result<()> {
+        // SAFETY: open() stores a NUL-terminated name in IFNAMSIZ bytes.
+        let current = unsafe { libc::if_nametoindex(self.interface_name.as_ptr()) };
+        if current != self.interface_index as u32 {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let mut pending: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: both outputs are initialized and sized for SO_ERROR.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                std::ptr::from_mut(&mut pending).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len as usize != size_of::<libc::c_int>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        match pending {
+            0 | libc::ENETDOWN => Ok(()),
+            code => Err(io::Error::from_raw_os_error(code)),
+        }
     }
 }
 
