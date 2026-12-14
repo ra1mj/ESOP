@@ -12,10 +12,10 @@ use esop_ethercat_core::{
     EthercatMaster, EthercatPort, EthercatState, FramePlan, FramePlanSet, FramePlanSetError,
     FramePoolError, MAX_ESC_FMMUS, MAX_ESC_SYNC_MANAGERS, MappingConfigController,
     MappingConfigPhase, MasterConfig, PdoConfigBatch, PdoConfigBatchError, PlanError, RequestState,
-    ScheduleDomain, ScheduleError, ScheduleTable, ScheduledDomainBank, ScheduledDomainError,
-    ScheduledPdoConfiguration, ScheduledProcessImageDomainEntry, ScheduledProcessInputEntry,
-    ScheduledProcessInputPlanError, ScheduledProcessInputs, ScheduledProcessTxError,
-    ScheduledProductionServiceCycleError, ScheduledProductionServiceFault,
+    RxSlotState, ScheduleDomain, ScheduleError, ScheduleTable, ScheduledDomainBank,
+    ScheduledDomainError, ScheduledPdoConfiguration, ScheduledProcessImageDomainEntry,
+    ScheduledProcessInputEntry, ScheduledProcessInputPlanError, ScheduledProcessInputs,
+    ScheduledProcessTxError, ScheduledProductionServiceCycleError, ScheduledProductionServiceFault,
     ScheduledProductionServiceScheduler, ScheduledProductionServices, SdoRequestBank,
     SdoRequestError, SlaveCopyProcessImage, StartupConfig, StartupConfigurationServices,
     StartupController, StartupError, StartupPhase, WatchdogController, WatchdogControllerConfig,
@@ -44,6 +44,10 @@ pub struct MasterStartupConfig {
     pub rx_poll_limit: u16,
     /// Extra non-blocking polls while a cyclic response is still on the wire.
     pub rx_empty_retries: u16,
+    /// Extra empty polls during PREOP configuration. Nonzero opts into a
+    /// bounded wait for all same-generation process and DC responses up to
+    /// the existing configuration step deadline. No request is retransmitted.
+    pub configuration_rx_empty_retries: u16,
 }
 
 impl MasterStartupConfig {
@@ -66,6 +70,17 @@ impl MasterStartupConfig {
             request_timeout_ns: 20_000_000,
             rx_poll_limit: 128,
             rx_empty_retries: 0,
+            configuration_rx_empty_retries: 0,
+        }
+    }
+
+    /// Non-blocking AF_PACKET defaults. Configuration receives have their
+    /// own retry limit, independent of the shorter active-cycle RX budget.
+    pub const fn linux_raw() -> Self {
+        Self {
+            rx_empty_retries: 128,
+            configuration_rx_empty_retries: 4096,
+            ..Self::new()
         }
     }
 }
@@ -126,6 +141,14 @@ pub enum MasterStartupError<E, const DOMAINS: usize = 1> {
     ConfigurationService(ScheduledProductionServiceCycleError<E, DOMAINS>),
     ConfigurationFault(ScheduledProductionServiceFault),
     ConfigurationInhibitedTx,
+    ConfigurationRx {
+        generation: u16,
+        pending_index: Option<u8>,
+        deadline_ns: u64,
+        finished_ns: u64,
+        report: CycleReport,
+        dc_error: Option<DcCyclicError>,
+    },
     NotReady(StartupPhase),
     LeftControlInFlight(usize),
     Activation(ProductActivationError),
@@ -307,6 +330,9 @@ impl<
         max_steps: u32,
         mut advance_ns: impl FnMut(&mut P, u64) -> Result<(), P::Error>,
     ) -> Result<u64, MasterStartupError<P::Error, DOMAINS>> {
+        if self.faulted {
+            return Err(MasterStartupError::NotReady(StartupPhase::Faulted));
+        }
         let mut used_steps = 0u32;
         while used_steps < max_steps
             && !self.configuration_initialized
@@ -339,6 +365,9 @@ impl<
         port: &mut P,
         mut poll_wait: impl FnMut(&mut P, u64) -> Result<(), P::Error>,
     ) -> Result<MasterStartupStep, MasterStartupError<P::Error, DOMAINS>> {
+        if self.faulted {
+            return Err(MasterStartupError::NotReady(StartupPhase::Faulted));
+        }
         if self.startup.phase() == StartupPhase::Ready {
             return Ok(MasterStartupStep::Ready);
         }
@@ -467,15 +496,24 @@ impl<
         FMMUS,
     >
 {
-    fn init_configuration<E>(&mut self, now_ns: u64) -> Result<(), MasterStartupError<E, DOMAINS>> {
+    fn init_configuration<E>(
+        &mut self,
+        now_ns: u64,
+        step_budget_ns: u64,
+    ) -> Result<(), MasterStartupError<E, DOMAINS>> {
         if self.controls.in_use() != 0 {
             self.faulted = true;
             return Err(MasterStartupError::LeftControlInFlight(
                 self.controls.in_use(),
             ));
         }
+        let mut engine = self.config.engine_config();
+        if self.config.configuration_rx_empty_retries != 0 {
+            engine.rx_empty_retries = self.config.configuration_rx_empty_retries;
+            engine.rx_budget_ns = step_budget_ns;
+        }
         self.master = EthercatMaster::<8, MAX_ETHERNET_FRAME_LEN>::new_with_bus_transit_count(
-            MasterConfig::new(self.config.destination_mac, self.config.source_mac),
+            engine,
             SLAVES as u16,
         );
         if self.has_pdo_service {
@@ -559,8 +597,9 @@ impl<
         remaining_steps: u32,
         advance_ns: &mut impl FnMut(&mut P, u64) -> Result<(), P::Error>,
     ) -> Result<u64, MasterStartupError<P::Error, DOMAINS>> {
+        let budget = self.product.metadata.deadline_ns.max(900_000);
         if !self.configuration_initialized {
-            self.init_configuration(port.now_ns())?;
+            self.init_configuration(port.now_ns(), budget)?;
         }
         let configured_schedule = self.product.domains.map(|d| ScheduleDomain {
             id: d.config.id,
@@ -621,8 +660,6 @@ impl<
         let mut scratch = [0u8; MAX_ETHERNET_FRAME_LEN];
         let mut dc_image = [0u8; DC_IMAGE_LEN];
         let step_delta = (self.product.metadata.base_period_ns / 10).max(10_000);
-        let budget = self.product.metadata.deadline_ns.max(900_000);
-
         for _ in 0..remaining_steps {
             if self.startup.phase() == StartupPhase::Ready {
                 return Ok(self.wire_actions);
@@ -657,6 +694,7 @@ impl<
 
             advance_ns(port, step_delta).map_err(MasterStartupError::Port)?;
             let now = port.now_ns();
+            let deadline_ns = now.saturating_add(budget);
             let generation = self.next_generation;
             self.next_generation = if self.next_generation == u16::MAX {
                 1
@@ -683,8 +721,8 @@ impl<
                         &mut self.master,
                         port,
                         generation,
-                        now + budget,
-                        now + budget,
+                        deadline_ns,
+                        deadline_ns,
                     )
                     .map_err(MasterStartupError::ProcessTx)?;
                 if process.failure.is_some() {
@@ -713,6 +751,9 @@ impl<
                     .with_dc_sync_configuration(&mut self.sync);
             }
 
+            if self.config.configuration_rx_empty_retries != 0 {
+                self.master.limit_next_polled_rx(deadline_ns);
+            }
             let report = self
                 .scheduler
                 .run_cycle(
@@ -730,8 +771,8 @@ impl<
                     &mut self.controls,
                     &mut services,
                     generation,
-                    now + budget,
-                    now + budget,
+                    deadline_ns,
+                    deadline_ns,
                 )
                 .map_err(|e| {
                     self.faulted = true;
@@ -740,6 +781,45 @@ impl<
             if let Some(fault) = report.fault() {
                 self.faulted = true;
                 return Err(MasterStartupError::ConfigurationFault(fault));
+            }
+            if self.config.configuration_rx_empty_retries != 0 {
+                // PDO outputs may legitimately have zero WKC before OP.
+                // Distinguish that response from a missing frame. Only the
+                // service FSM may settle an independent mailbox/control lease.
+                let pending_index = self
+                    .product
+                    .datagrams
+                    .iter()
+                    .map(|d| d.spec.index)
+                    .chain(self.dc_enabled.then_some(self.config.dc_datagram_index))
+                    .chain(
+                        self.config
+                            .dc_sync_window
+                            .map(|window| window.datagram_index),
+                    )
+                    .find(|&index| {
+                        let entry = self.master.rx_entry(index);
+                        entry.state == RxSlotState::Armed && entry.generation == generation
+                    });
+                let rx = report.received();
+                let finished_ns = port.now_ns();
+                if pending_index.is_some()
+                    || rx.dc_result.is_err()
+                    || rx.transport_error.is_some()
+                    || rx.report.link_down
+                    || !report.post_receive_deadline_met()
+                    || finished_ns >= deadline_ns
+                {
+                    self.faulted = true;
+                    return Err(MasterStartupError::ConfigurationRx {
+                        generation,
+                        pending_index,
+                        deadline_ns,
+                        finished_ns,
+                        report: rx.report,
+                        dc_error: rx.dc_result.err(),
+                    });
+                }
             }
             self.wire_actions += 1;
         }
@@ -783,6 +863,9 @@ impl<
         >,
         MasterStartupError<(), DOMAINS>,
     > {
+        if self.faulted {
+            return Err(MasterStartupError::NotReady(StartupPhase::Faulted));
+        }
         if self.startup.phase() != StartupPhase::Ready {
             return Err(MasterStartupError::NotReady(self.startup.phase()));
         }

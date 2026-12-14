@@ -339,6 +339,7 @@ pub enum CycleError<E> {
 
 pub struct EthercatMaster<const SLOTS: usize, const MTU: usize> {
     config: MasterConfig,
+    next_poll_deadline_ns: u64,
     cycle: u64,
     frames: FramePool<SLOTS, MTU>,
     rx_index: RxIndexTable,
@@ -356,6 +357,7 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
     pub const fn new(config: MasterConfig) -> Self {
         Self {
             config,
+            next_poll_deadline_ns: u64::MAX,
             cycle: 0,
             frames: FramePool::new(),
             rx_index: RxIndexTable::new(),
@@ -374,6 +376,13 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
 
     pub const fn config(&self) -> MasterConfig {
         self.config
+    }
+
+    /// Cap the next polled RX session at an absolute port-clock deadline.
+    /// This includes time already spent on TX. It never extends the normal
+    /// receive budget or any individual datagram lease.
+    pub fn limit_next_polled_rx(&mut self, deadline_ns: u64) {
+        self.next_poll_deadline_ns = self.next_poll_deadline_ns.min(deadline_ns);
     }
 
     /// Reap late RX expectations before reusing a fixed datagram index for
@@ -863,7 +872,10 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
         self.cycle = self.cycle.wrapping_add(1);
         let mut report = CycleReport::new(self.cycle);
         let start_ns = port.now_ns();
-        let deadline_ns = start_ns.saturating_add(self.config.rx_budget_ns);
+        let cap_ns = core::mem::replace(&mut self.next_poll_deadline_ns, u64::MAX);
+        let deadline_ns = start_ns
+            .saturating_add(self.config.rx_budget_ns)
+            .min(cap_ns);
         self.expire_rx_entries(start_ns, &mut report);
 
         if port.link_state() == LinkState::Down {

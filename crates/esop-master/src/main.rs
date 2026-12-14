@@ -843,12 +843,11 @@ fn run_product<
         start_now,
         MasterStartupConfig {
             dc_sync_window: cli.dc_window_ns.map(MasterDcSyncWindow::new),
-            rx_empty_retries: if cli.backend == BackendChoice::Raw {
-                128
+            ..if cli.backend == BackendChoice::Raw {
+                MasterStartupConfig::linux_raw()
             } else {
-                0
-            },
-            ..MasterStartupConfig::new()
+                MasterStartupConfig::new()
+            }
         },
     )
     .map_err(|e| format!("master startup init: {e:?}"))?;

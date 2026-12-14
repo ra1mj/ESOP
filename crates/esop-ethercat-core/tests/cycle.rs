@@ -757,6 +757,28 @@ fn polled_receive_drops_a_frame_returned_after_the_deadline() {
 }
 
 #[test]
+fn absolute_rx_cap_is_single_use_and_preserves_outstanding_leases() {
+    let mut master = EthercatMaster::<2, MTU>::new(MasterConfig::new([0xff; 6], [0; 6]));
+    arm_response(&mut master, 63, 42, 2);
+    let mut port = QueuedPort {
+        frames: [response_frame(63, &[1, 2]), ([0; MTU], 0)],
+        next: 0,
+        now_ns: 100,
+        poll_delay_ns: 1,
+    };
+    master.limit_next_polled_rx(100);
+    master.limit_next_polled_rx(101);
+    let first = master.cycle_receive(&mut port, &mut [0; MTU], 42).unwrap();
+    assert!(first.budget_exhausted);
+    assert_eq!(port.next, 0);
+    assert_eq!(master.rx_entry(63).state, RxSlotState::Armed);
+    let second = master.cycle_receive(&mut port, &mut [0; MTU], 42).unwrap();
+    assert_eq!(second.parsed_datagrams, 1);
+    assert!(!second.budget_exhausted);
+    assert_eq!(master.rx_entry(63).state, RxSlotState::Empty);
+}
+
+#[test]
 fn polled_receive_bounds_repeated_bad_frames_even_with_a_frozen_clock() {
     let mut config = MasterConfig::new([0xFF; 6], [1, 2, 3, 4, 5, 6]);
     config.rx_budget_frames = 3;
