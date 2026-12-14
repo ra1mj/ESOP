@@ -628,9 +628,11 @@
     {
       "id": "real_slave_interoperability",
       "status": "development_hil",
-      "scope": "Mixed-vendor virtual SII/CoE checks plus a Linux inhibited acquisition workflow and independent SYNC0 edge analysis",
+      "scope": "Mixed-vendor virtual SII/CoE checks, bounded per-drive 0x1018 verification, Linux inhibited acquisition and independent SYNC0 analysis",
       "evidence": [
         "crates/esop-master-runtime/tests/mixed_vendor.rs",
+        "crates/esop-master-runtime/src/identity.rs",
+        "crates/esop-master-runtime/tests/drive_identity.rs",
         "config/examples/sim-mixed-vendor/product.json",
         "scripts/hil_bench.py",
         "scripts/tests/test_hil_bench.py",
@@ -725,6 +727,32 @@
         "docs/motor-bringup.md"
       ],
       "limitation": "Software/simulator evidence only; raw scan requires exclusive bus ownership and explicit station assignment, issues EEPROM read setup writes, does not take EEPROM PDI ownership or change AL/PDO/DC configuration, and never grants motion or hardware qualification"
+    },
+    {
+      "id": "ethercat_pcapng_inspection",
+      "status": "implemented",
+      "scope": "Bounded offline PCAPNG Ethernet EPB parsing, optional directional correlation, SII field observations and fixed external regression summaries",
+      "evidence": [
+        "crates/esop-capture/src/pcapng.rs",
+        "crates/esop-capture/src/bin/esop-inspect.rs",
+        "crates/esop-capture/tests/inspect.rs",
+        "scripts/check-interop-captures.py",
+        "qualification/interop_captures.json",
+        "docs/ethercat-interop.md"
+      ],
+      "limitation": "Untagged Ethernet only. No replay binding, transmission, device authorization or hardware qualification."
+    },
+    {
+      "id": "ethercat_wide_mailbox",
+      "status": "implemented",
+      "scope": "Optional 1024-byte mailbox and control payload capacity with 16-bit request lengths and independent PDO RAM bounds",
+      "evidence": [
+        "crates/esop-ethercat-core/src/control.rs",
+        "crates/esop-ethercat-core/src/mailbox.rs",
+        "crates/esop-ethercat-sim/tests/transport.rs",
+        "crates/esop-cfggen/tests/generation.rs"
+      ],
+      "limitation": "Default 128 bytes. Larger fixed storage requires per-target memory and timing validation."
     },
     {
       "id": "ethercat_exact_capture_replay",

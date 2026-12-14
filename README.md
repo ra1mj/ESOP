@@ -98,6 +98,15 @@ cargo run --locked --release -p esop-master -- \
 
 两套仿真 ESI 使用不同的完整厂商 ID。可在 `diagnostics.json` 中查看启动身份、两组 Domain、时钟与主机耗时。仿真身份只用于回归。真实设备采用独立的[双厂商台架采集与 SYNC0 分析流程](docs/hil-bench.md)。
 
+### 5. 复核驱动身份和外部抓包
+
+```bash
+cargo run --locked --release -p esop-master -- --backend sim --product mixed-vendor \
+  --inhibit-motion --check-drive-identity --cycles 500 --output-dir build/identity/sim
+```
+
+检查 `diagnostics.json` 的 `drive_identity`，逐站对照 SII 与 CoE 身份对象四项读回。设备需要更大的物理邮箱时可显式启用 `wide-mailbox`。外部 PCAPNG 使用 `esop-inspect` 离线检查，见[身份、邮箱与抓包核验](docs/ethercat-interop.md)。
+
 ## 架构与工作区
 
 ```mermaid

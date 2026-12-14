@@ -30,7 +30,7 @@
 
 **合帧与故障处理有取舍。** [周期收发实现](https://github.com/ethercrab-rs/ethercrab/blob/3d18fd3a4a2808fd4cd3c7bcb96ef5fb34c6311f/src/subdevice_group/tx_rx_impl.rs#L18-L119)允许 FRMW、LRW 和状态查询共帧，有机会减少帧数。PDI 写锁跨越等待响应的过程，单个应用组的其他访问者可能等待。多帧数据逐段回填，应用应处理后续帧失败、WKC 和截止时间。不能单凭 Rust、异步或零分配推导实时上界。
 
-**实用的回归材料。** [PCAPNG 测试工具](https://github.com/ethercrab-rs/ethercrab/blob/3d18fd3a4a2808fd4cd3c7bcb96ef5fb34c6311f/tests/util.rs#L187-L265)解析捕获块并按报文特征组织请求和响应，便于把设备问题留作离线用例。ESOP 的 [esop-capture](../crates/esop-capture) 使用 classic PCAP 加方向元数据，严格复现已知产品和虚拟时钟。二者文件不能直接互换。
+**实用的回归材料。** [PCAPNG 测试工具](https://github.com/ethercrab-rs/ethercrab/blob/3d18fd3a4a2808fd4cd3c7bcb96ef5fb34c6311f/tests/util.rs#L187-L265)解析捕获块并按报文特征组织请求和响应，便于把设备问题留作离线用例。ESOP 的 [esop-capture](../crates/esop-capture) 使用 classic PCAP 加方向元数据，严格复现已知产品和虚拟时钟。可用 [esop-inspect](ethercat-interop.md) 只读检查上游 PCAPNG 并提取 SII 观察值。精确回放仍要求自身的产品绑定和方向记录。
 
 **锁定实际版本。** [功能清单](https://github.com/ethercrab-rs/ethercrab/blob/3d18fd3a4a2808fd4cd3c7bcb96ef5fb34c6311f/README.md#L155-L178)说明无分配模式仍需异步执行器，并列出 ESI XML 导入等待办事项。[发布版 0.7.1](https://docs.rs/ethercrab/0.7.1/ethercrab/) 与所读主线在初始化状态、收发接口、io-uring 默认开关等方面存在差异，移植前应核对[变更记录](https://github.com/ethercrab-rs/ethercrab/blob/3d18fd3a4a2808fd4cd3c7bcb96ef5fb34c6311f/CHANGELOG.md#L7-L40)。
 

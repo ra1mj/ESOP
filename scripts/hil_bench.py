@@ -17,6 +17,8 @@ FILES = ("device_inventory.json", "product_config.json", "probe.json", "comparis
          "summary.json", "diagnostics.json", "allocations.json")
 BINARIES = ("esop-master", "esop-cfggen", "probe")
 SIM_VENDORS = {0xE500, 0x5A17E500}
+ACQUISITION_SCHEMA = "esop.inhibited-bench.v2"
+IDENTITY_FIELDS = ("vendor_id", "product_code", "revision", "serial")
 
 
 def require(ok, reason):
@@ -66,14 +68,17 @@ def setup(directory):
             and inventory["devices"] == product["slaves"], "inventory/product mismatch")
     stations = inventory["devices"]
     axes = {a["slave_position"] for a in product["axes"]}
-    drives = [s for s in stations if s["kind"] == "cia402_drive" and s["position"] in axes]
-    vendors = {number(s["vendor_id"]) for s in drives}
+    drives = [s for s in stations if s["kind"] == "cia402_drive"]
+    vendors = {number(s["vendor_id"]) for s in drives if s["position"] in axes}
     require(3 <= len(stations) <= 32 and len(vendors) >= 2
             and all(number(s["vendor_id"]) not in SIM_VENDORS | {0} for s in stations),
             "requires two distinct physical drive vendors mapped to axes")
     require(any(s["kind"] == "ethercat_io" for s in stations), "missing independent EtherCAT IO")
     require([s["position"] for s in stations] == list(range(len(stations))), "invalid station order")
-    require(all(number(s.get("serial")) for s in drives), "bind drive serials before collection")
+    require(all(s.get("mailbox_capability") == "coe" for s in drives),
+            "every CiA 402 drive needs CoE for 0x1018")
+    require(all(type(number(s.get("serial"))) is int and 0 < number(s["serial"]) < 2**32
+                for s in drives), "bind drive serials before collection")
     require(len({(number(s["vendor_id"]), number(s["product_code"]), number(s["serial"]))
                  for s in drives}) == len(drives), "ambiguous drive serial identity")
     period = product["cycle"]["base_period_ns"]
@@ -96,12 +101,62 @@ def check_probe(directory, interface, product, stations):
             and comparison["config_sha256"] == product["config_sha256"], "inventory comparison failed")
     require(len(stations) == len(probe["slaves"]) == comparison["expected_slaves"] == comparison["observed_slaves"], "inventory count mismatch")
     for device, observed in zip(stations, probe["slaves"]):
-        for key in ("position", "station_address", "vendor_id", "product_code", "revision", "serial"):
+        for key in ("position", "station_address", *IDENTITY_FIELDS):
+            require(type(observed[key]) is int, f"non-integer probe {key}")
             if key != "serial" or number(device[key]):
                 require(number(device[key]) == observed[key], f"probe {key} mismatch")
         require((observed["dc_system_time"] is not None) == device["dc"]["required"],
                 "unexpected DC responder set")
     return probe["slaves"]
+
+
+def check_drive_identity(stations, observed, diag):
+    """Recheck each 0x1018 upload independently of the master verdict."""
+    identity = diag.get("drive_identity")
+    require(isinstance(identity, dict) and identity.get("complete") is True,
+            "missing or incomplete drive_identity 0x1018 evidence")
+    expected = [s for s in stations if s["kind"] == "cia402_drive"]
+    rows = identity.get("drives")
+    require(isinstance(rows, list) and len(rows) == len(expected) > 0,
+            "wrong number of 0x1018 drive records")
+    startup = diag.get("startup_identity")
+    require(isinstance(startup, list) and len(startup) == len(observed) == len(stations),
+            "missing startup or probe identity")
+    by_position = {}
+    for row in rows:
+        require(isinstance(row, dict) and type(row.get("position")) is int
+                and row["position"] not in by_position, "invalid or duplicate 0x1018 position")
+        by_position[row["position"]] = row
+    for device in expected:
+        pos = device["position"]
+        tag = f"drive position {pos} 0x1018"
+        require(type(pos) is int and pos in by_position and 0 <= pos < len(stations),
+                f"{tag} missing")
+        row, probe, live = by_position[pos], observed[pos], startup[pos]
+        address = number(device["station_address"])
+        require(type(address) is int and 0 < address < 2**16 and all(
+            isinstance(item, dict) and type(item.get("position")) is int and item["position"] == pos
+            and type(item.get("station_address")) is int and item["station_address"] == address
+            for item in (probe, live, row)), f"{tag} station mismatch")
+        require(all(isinstance(row.get(k), list) and len(row[k]) == 4 for k in ("sii", "coe", "errors")),
+                f"{tag} requires four SII, CoE and error entries")
+        require(type(row.get("wkc_mismatches")) is int and row["wkc_mismatches"] == 0,
+                f"{tag} invalid WKC evidence")
+        for index, key in enumerate(IDENTITY_FIELDS):
+            field = f"{tag}:{index + 1:02d} {key}"
+            error = row["errors"][index]
+            if error is not None and row["coe"][index] is None:
+                raise ValueError(f"{field} read error: {error!r}")
+            values = (number(device[key]), probe.get(key), live.get(key), row["sii"][index], row["coe"][index])
+            require(all(type(n) is int and 0 <= n < 2**32 for n in values),
+                    f"{field} missing or invalid uint32")
+            require(len(set(values)) == 1,
+                    f"{field} mismatch: product/probe/startup/SII/CoE "
+                    + "/".join(f"0x{n:08x}" for n in values))
+            require(error is None, f"{field} read error: {error!r}")
+        require(row.get("passed") is True, f"{tag} failed")
+    require(identity.get("passed") is True, "0x1018 identity check failed")
+    return identity
 
 
 def external_sync(path, run_id, clocks, cycles, period, limit, *, wakeup_max_ns=None):
@@ -195,8 +250,8 @@ def verify_domains(expected, reports, cycles):
 
 def inspect(directory, scope, instrument, waveform):
     run = load(directory / "acquisition.json")
-    require(run["schema_version"] == "esop.inhibited-bench.v1" and run["hardware_qualified"] is False,
-            "invalid acquisition")
+    require(run["schema_version"] == ACQUISITION_SCHEMA and run["hardware_qualified"] is False,
+            f"requires a new {ACQUISITION_SCHEMA} acquisition with CoE 0x1018 evidence")
     require(type(run["cycles"]) is int and type(run["cpu"]) is int and run["cpu"] >= 0
             and type(run["priority"]) is int and 1 <= run["priority"] <= 99
             and type(run["window_ns"]) is int and run["interface"] and run["kernel"]
@@ -215,6 +270,10 @@ def inspect(directory, scope, instrument, waveform):
         require(data["schema_version"] == schema and data["backend"] == "raw"
                 and data["config_sha256"] == product["config_sha256"] and data["hardware_qualified"] is False,
                 "raw product or evidence source mismatch")
+    limit = run["mailbox_limit_bytes"]
+    require(type(limit) is int and limit in (128, 1024) and diag["mailbox_limit_bytes"] == limit,
+            "compiled mailbox limit mismatch")
+    drive_identity = check_drive_identity(stations, observed, diag)
     schedule = diag["scheduling"]
     require(diag["clock"] == "host_monotonic" and schedule["paced"] is False and schedule["preempt_rt"] is True
             and schedule["backup_interface"] is None and diag["redundancy"] is None
@@ -319,6 +378,7 @@ def inspect(directory, scope, instrument, waveform):
     if not edges["within_limit"]:
         issues.append("external_dc")
     return {"run_id": run["run_id"], "hardware_qualified": False, "inhibited_checks_passed": not issues,
+            "acquisition_schema": ACQUISITION_SCHEMA, "drive_identity": drive_identity,
             "issues": issues, "host_latency": latency, "external_dc": edges,
             "acquisition_sha256": acquisition_sha}
 
@@ -339,7 +399,8 @@ def acquire(args):
     def cargo(*params, **env):
         subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", target, *params],
                        cwd=ROOT, check=True, env=dict(os.environ, **env))
-    cargo("-p", "esop-cfggen")
+    mailbox_options = ["--features", "wide-mailbox"] if args.wide_mailbox else []
+    cargo("-p", "esop-cfggen", *mailbox_options)
     cargo("-p", "esop-ethercat-linux-port", "--example", "probe")
     shutil.copy2(target / "release/esop-cfggen", binaries)
     shutil.copy2(target / "release/examples/probe", binaries)
@@ -348,7 +409,7 @@ def acquire(args):
         (directory / name).write_bytes((directory / "generated" / name).read_bytes())
     product, stations, clocks = setup(directory)
     require(0 < args.window_ns < product["cycle"]["base_period_ns"] // 2, "invalid sync window")
-    cargo("-p", "esop-master", ESOP_MASTER_PRODUCT_RS=str(directory / "generated/esop_product_config.rs"))
+    cargo("-p", "esop-master", *mailbox_options, ESOP_MASTER_PRODUCT_RS=str(directory / "generated/esop_product_config.rs"))
     shutil.copy2(target / "release/esop-master", binaries)
     hashes = binary_hashes(directory)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -362,19 +423,35 @@ def acquire(args):
                                   args.interface, "--assign-stations"])
     save("comparison.json", [binaries / "esop-cfggen", "check-probe", "--backend", "raw",
                               "--input", product_path, "--probe", directory / "probe.json"])
-    check_probe(directory, args.interface, product, stations)
+    observed = check_probe(directory, args.interface, product, stations)
     binary = binaries / "esop-master"
     require(hashes == binary_hashes(directory), "binary changed before raw startup")
-    subprocess.run(prefix + [binary, "--product", "bound", "--backend", "raw", "--inhibit-motion",
-                   "--iface", args.interface, "--rt-cpu", str(args.cpu), "--rt-priority", str(args.priority),
-                   "--cycles", str(args.cycles), "--dc-window-ns", str(args.window_ns),
-                   "--capture-limit", "0", "--output-dir", directory], check=True)
+    command = prefix + [binary, "--product", "bound", "--backend", "raw", "--inhibit-motion",
+                        "--check-drive-identity", "--iface", args.interface,
+                        "--rt-cpu", str(args.cpu), "--rt-priority", str(args.priority),
+                        "--cycles", str(args.cycles), "--dc-window-ns", str(args.window_ns),
+                        "--capture-limit", "0", "--output-dir", directory]
+    try:
+        subprocess.run(command, check=True)
+    except subprocess.CalledProcessError:
+        # The master emits diagnostics but no summary on an identity failure.
+        # Surface the actual field and readback rather than only its exit code.
+        diagnostics = directory / "diagnostics.json"
+        if diagnostics.is_file():
+            check_drive_identity(stations, observed, load(diagnostics))
+        raise
     require(hashes == binary_hashes(directory), "binary changed during the run")
-    require(load(directory / "summary.json")["config_sha256"] == product["config_sha256"],
-            "master product differs from probe comparison")
-    manifest = {"schema_version": "esop.inhibited-bench.v1", "hardware_qualified": False,
+    summary, diag = (load(directory / name) for name in ("summary.json", "diagnostics.json"))
+    require(all(report["backend"] == "raw" and report["hardware_qualified"] is False
+                and report["config_sha256"] == product["config_sha256"] for report in (summary, diag))
+            and summary["motion_inhibited"] is True and summary["active_cycles"] == 0,
+            "raw product or motion inhibition evidence mismatch")
+    check_drive_identity(stations, observed, diag)
+    require(diag["mailbox_limit_bytes"] == (1024 if args.wide_mailbox else 128),
+            "unexpected master mailbox capacity")
+    manifest = {"schema_version": ACQUISITION_SCHEMA, "hardware_qualified": False,
                 "run_id": run_id, "commit": commit, "executable_sha256": hashes["esop-master"],
-                "binary_hashes": hashes,
+                "binary_hashes": hashes, "mailbox_limit_bytes": diag["mailbox_limit_bytes"],
                 "kernel": platform.release(), "cpu": args.cpu, "priority": args.priority,
                 "window_ns": args.window_ns, "interface": args.interface, "cycles": args.cycles,
                 "hashes": {name: sha(directory / name) for name in FILES}}
@@ -387,6 +464,7 @@ def main():
     live = commands.add_parser("acquire")
     live.add_argument("--execute-inhibited", action="store_true")
     live.add_argument("--sudo", action="store_true", help="use sudo only for probe and raw master")
+    live.add_argument("--wide-mailbox", action="store_true", help="build cfggen and master with a 1024-byte mailbox limit")
     live.add_argument("--product", type=Path, required=True)
     live.add_argument("--interface", required=True)
     for name in ("cycles", "cpu", "priority", "window-ns"):

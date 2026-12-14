@@ -7,7 +7,7 @@
 ```sh
 cargo run --locked --release -p esop-master -- \
   --backend sim --product mixed-vendor --paced --inhibit-motion \
-  --dc-window-ns 1000 --cycles 1000 --output-dir build/master/paced
+  --check-drive-identity --dc-window-ns 1000 --cycles 1000 --output-dir build/master/paced
 python3 -m unittest discover -s scripts/tests -p test_hil_bench.py
 ```
 
@@ -19,7 +19,7 @@ python3 -m unittest discover -s scripts/tests -p test_hil_bench.py
 
 ## 实机准备
 
-- 按[电机接入指南](motor-bringup.md)确认设备、接线与原厂 ESI，选择独立的物理接口，停止其他主站。需要两种真实厂商的 CiA 402 驱动、独立 EtherCAT IO，以及每个驱动绑定的非零序列号。先落实独立的机械与电气安全措施。IO 也可能影响设备，须评审初始输出及失效行为。
+- 按[电机接入指南](motor-bringup.md)确认设备、接线与原厂 ESI，选择独立的物理接口，停止其他主站。需要两个不同真实厂商的 CiA 402 驱动映射到轴，并配备独立 EtherCAT IO。所有配置为 `cia402_drive` 的从站都要支持 CoE、允许读取 `0x1018:01–04` 并绑定非零序列号。先落实独立的机械与电气安全措施。IO 也可能影响设备，须评审初始输出及失效行为。
 - 使用支持 [PREEMPT_RT](https://docs.kernel.org/core-api/real-time/index.html) 的 Linux。预先选择允许使用的 CPU 和 FIFO 优先级，给中断、看门狗和监督进程保留资源。严格模式必须检测到 `/sys/kernel/realtime=1`，并成功设置[线程亲和性](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)、[内存锁定](https://man7.org/linux/man-pages/man2/mlock.2.html)和 [SCHED_FIFO](https://man7.org/linux/man-pages/man7/sched.7.html)。任何设置失败都在启动报文发送前退出。单独的身份探测已经分配的站地址不会回滚。
 - 本检查按单口拓扑执行。所有被测驱动都要参与 DC，指定唯一参考站，每个被测站每个基础周期产生一次 SYNC0。使用共同时基的独立采集仪，校准通道延时，预先准备外部触发或连续采集，记录通道与站位置对应关系。保存原始波形、仪器编号、校准记录和转换过程。无法确定主站周期与边沿对应关系时不要宣称通过。
 
@@ -33,6 +33,27 @@ python3 scripts/hil_bench.py acquire \
 ```
 
 每次采集在新目录的 `cargo-target/` 内独立构建，并将 `esop-cfggen`、`probe` 和静态绑定产品的 `esop-master` 复制到该次采集的 `bin/`。探测或 `check-probe` 不匹配、程序摘要变化都会阻止主站启动。结束后再次验证程序和产品配置。保留 `bin/`、`acquisition.json` 和清单中七份 JSON 文件供复核。中间构建缓存 `cargo-target/` 不参与离线分析。失败时已有部分产物会保留，不可当作完整结果。应保持工作树与本次目录不被其他任务写入，摘要本身不提供来源认证。
+
+如果产品中的 SM0 或 SM1 邮箱需要 129 至 1024 字节，在 `acquire` 命令追加 `--wide-mailbox`。默认缓冲上限为 128 字节。生成器和主站使用相同构建特性，报告中的 `mailbox_limit_bytes` 记录实际编译上限。详见[外部设备核验](ethercat-interop.md)。
+
+## 逐站核对驱动身份
+
+`acquire` 固定使用 `--inhibit-motion --check-drive-identity`、有限周期和输出目录。启动阶段先校验 SII。进入 OP 后，主站在禁止运动的周期内逐站通过 CoE 读取身份对象。每台配置的驱动都要参加，包括未单独映射到轴的驱动。IO 从站不计入驱动数。
+
+`diagnostics.json` 顶层的 `drive_identity.drives` 按物理位置和站地址关联驱动。`sii`、`coe` 和 `errors` 三个数组各有四项，顺序如下。
+
+| 子索引 | 字段 | 核对内容 |
+| --- | --- | --- |
+| `0x1018:01` | `vendor_id` | 完整厂商 ID |
+| `0x1018:02` | `product_code` | 产品码 |
+| `0x1018:03` | `revision` | 修订号 |
+| `0x1018:04` | `serial` | 序列号 |
+
+采集和离线分析分别核对产品、独立探测、启动身份、SII 和 CoE 五组数值。四项读回均须为 32 位无符号整数，`errors` 须全为 `null`，`wkc_mismatches` 须为零。该计数覆盖该站请求期间的总线 WKC 异常，仅凭此计数不能把故障归因于该站邮箱。缺站、重复站、读取未完成、SDO 错误、数值差异或任一失败标志都会阻止验收。采集失败时先查看 stderr 及保留的 `diagnostics.json`，必要时增加运行周期并重新采集。
+
+部分厂商可能对 SII 与 CoE 的产品码采用不同编码。如果 `0x1018:02` 不一致，工具会报告位置与各来源的原始值，保留差异并拒绝通过。请按对应固件和厂商资料核查，工具不会自动改值或忽略差异。
+
+新采集使用 `esop.inhibited-bench.v2`。历史 `v1` 记录可留作追溯，缺少逐站证据时应重新采集，修改版本号无法补齐证据。离线结果保留 `acquisition_schema` 和 `drive_identity`。身份核对通过仅说明本次台架记录一致，`hardware_qualified` 仍为 `false`，不产生运动许可。
 
 ## 用总线帧关联独立测量
 

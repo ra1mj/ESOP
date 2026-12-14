@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -88,6 +89,14 @@ class BenchTests(unittest.TestCase):
         digest = product["config_sha256"]
         identity = [{k: bench["number"](s[k]) or 0 for k in (
             "position", "station_address", "vendor_id", "product_code", "revision", "serial")} for s in devices]
+        drives = []
+        for station, device in zip(identity, devices):
+            if device["kind"] != "cia402_drive":
+                continue
+            values = [station[k] for k in ("vendor_id", "product_code", "revision", "serial")]
+            drives.append(dict(position=station["position"], station_address=station["station_address"],
+                               sii=values, coe=values.copy(), errors=[None]*4,
+                               wkc_mismatches=0, passed=True))
         source = dict(hardware_qualified=False, backend="linux_raw", interface="test")
         self.save("probe.json", dict(source, schema_version="esop.hardware-probe.v1",
                                      slaves=[dict(s, dc_system_time=0 if i < 2 else None)
@@ -110,12 +119,13 @@ class BenchTests(unittest.TestCase):
                                "post_publication_deadline_misses".split(), 0)
         dist = dict(samples=1000, bucket_ns=1000, max_ns=8000, p50_ns=4000, p99_ns=6000, p999_ns=7500, overflow=0)
         app_bytes = b"".join((i*1000000+17).to_bytes(8, "little") for i in range(1, 1001))
-        diag = dict(binding, schema_version="esop.master-diagnostics.v1", cycle_error=None,
+        diag = dict(binding, schema_version="esop.master-diagnostics.v1", cycle_error=None, mailbox_limit_bytes=128,
             frmw_application_sha256=hashlib.sha256(app_bytes).hexdigest(),
             scheduling=dict(paced=False, preempt_rt=True, primary_interface="test", backup_interface=None,
                             verified_policy=dict(cpu=1, fifo_priority=10), timing_clock="host_monotonic"),
             clock="host_monotonic", redundancy=None, suspected_link=None, first_wire_error=None,
             startup_identity=[dict(s, online=True, configured=True) for s in identity],
+            drive_identity=dict(complete=True, passed=True, drives=drives),
             event_counts=dict(monitor_faults=0, emergencies=0),
             queue_losses=dict.fromkeys("wire procbuf monitor emergency_forwarding recovery".split(), 0),
             host_or_virtual_latency=dict(execution=dist, completion_from_target=dist, wakeup_lateness=dist),
@@ -137,9 +147,9 @@ class BenchTests(unittest.TestCase):
 
     def seal(self):
         hashes = {name: bench["sha"](self.root / name) for name in bench["FILES"]}
-        self.save("acquisition.json", dict(schema_version="esop.inhibited-bench.v1", hardware_qualified=False,
+        self.save("acquisition.json", dict(schema_version="esop.inhibited-bench.v2", hardware_qualified=False,
                   run_id=f"{1:032d}", kernel="test", commit="1"*40,
-                  binary_hashes=bench["binary_hashes"](self.root),
+                  binary_hashes=bench["binary_hashes"](self.root), mailbox_limit_bytes=128,
                   executable_sha256=bench["sha"](self.root / "bin/esop-master"),
                   interface="test", window_ns=50, cpu=1, priority=10, cycles=1000, hashes=hashes))
         self.save("instrument.json", dict(schema_version="esop.sync0-instrument.v1",
@@ -156,6 +166,8 @@ class BenchTests(unittest.TestCase):
         report = self.inspect()
         self.assertTrue(report["inhibited_checks_passed"])
         self.assertFalse(report["hardware_qualified"])
+        self.assertEqual(report["acquisition_schema"], "esop.inhibited-bench.v2")
+        self.assertEqual(report["drive_identity"], diag["drive_identity"])
         diag["cyclic"]["receive"]["wkc_mismatches"] = 1
         self.save("diagnostics.json", diag)
         with self.assertRaisesRegex(ValueError, "hash mismatch"):
@@ -175,6 +187,89 @@ class BenchTests(unittest.TestCase):
         self.seal()
         with self.assertRaisesRegex(ValueError, "raw product"):
             self.inspect()
+
+    def test_v1_and_missing_readbacks_require_a_new_run(self):
+        diag = self.fixture()
+        run = bench["load"](self.root / "acquisition.json")
+        run["schema_version"] = "esop.inhibited-bench.v1"
+        self.save("acquisition.json", run)
+        with self.assertRaisesRegex(ValueError, "requires a new.*v2"):
+            self.inspect()
+        del diag["drive_identity"]
+        self.save("diagnostics.json", diag)
+        self.seal()
+        with self.assertRaisesRegex(ValueError, "incomplete drive_identity"):
+            self.inspect()
+
+    def test_1018_rechecks_every_subindex_even_with_a_positive_verdict(self):
+        baseline = self.fixture()
+        for source in ("sii", "coe"):
+            for index, key in enumerate(("vendor_id", "product_code", "revision", "serial")):
+                diag = copy.deepcopy(baseline)
+                diag["drive_identity"]["drives"][1][source][index] ^= 0x40000000
+                self.save("diagnostics.json", diag)
+                self.seal()
+                with self.subTest(source=source, key=key), self.assertRaisesRegex(
+                        ValueError, f"position 1 0x1018:0{index+1} {key} mismatch"):
+                    self.inspect()
+
+    def test_1018_rejects_incomplete_ambiguous_and_malformed_evidence(self):
+        base = self.fixture()
+        _, stations, _ = bench["setup"](self.root)
+        probe = bench["load"](self.root / "probe.json")["slaves"]
+        changes = [
+            lambda x: x.update(complete=False),
+            lambda x: x.update(passed=1),
+            lambda x: x.update(drives=[]),
+            lambda x: x["drives"].pop(),
+            lambda x: x["drives"].append(x["drives"][0]),
+            lambda x: x["drives"][0].update(position=1),
+            lambda x: x["drives"][0].update(position=False),
+            lambda x: x["drives"][0].update(station_address=4097.0),
+            lambda x: x["drives"][0].update(station_address=4098),
+            lambda x: x["drives"][1].update(passed=False),
+            lambda x: x["drives"][1].update(wkc_mismatches=1),
+            lambda x: x["drives"][1].update(wkc_mismatches=False),
+            lambda x: x["drives"][1].pop("wkc_mismatches"),
+            lambda x: x["drives"][0].update(errors=[None, "abort", None, None]),
+            lambda x: x["drives"][0].update(errors=[None]*3),
+            lambda x: x["drives"][0].update(coe=[0, 1, 2]),
+            lambda x: x["drives"][0].update(sii=None),
+        ]
+        for source in ("coe", "sii"):
+            for bad in (None, "", "1", -1, True, 1.0, 2**32):
+                changes.append(lambda x, s=source, v=bad: x["drives"][0][s].__setitem__(3, v))
+        for index, change in enumerate(changes):
+            diag = copy.deepcopy(base)
+            change(diag["drive_identity"])
+            with self.subTest(case=index), self.assertRaises(ValueError):
+                bench["check_drive_identity"](stations, probe, diag)
+
+        # A third configured drive cannot be skipped merely because it has no axis.
+        stations[2]["kind"] = "cia402_drive"
+        with self.assertRaisesRegex(ValueError, "number of 0x1018"):
+            bench["check_drive_identity"](stations, probe, base)
+
+    def test_1018_rejects_disagreement_when_both_reported_arrays_were_changed(self):
+        diag = self.fixture()
+        row = diag["drive_identity"]["drives"][0]
+        row["sii"][1] = row["coe"][1] = 0x12345678
+        row["passed"] = diag["drive_identity"]["passed"] = False
+        self.save("diagnostics.json", diag)
+        self.seal()
+        with self.assertRaisesRegex(ValueError, "product_code mismatch.*0x12345678"):
+            self.inspect()
+
+    def test_1018_preflight_requires_serial_and_coe_for_every_drive(self):
+        for field, invalid in [("mailbox_capability", "none"), ("serial", None),
+                               ("serial", False), ("serial", "0x00000000")]:
+            self.fixture()
+            for file, key in [("device_inventory.json", "devices"), ("product_config.json", "slaves")]:
+                data = bench["load"](self.root / file)
+                data[key][0][field] = invalid
+                self.save(file, data)
+            with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                bench["setup"](self.root)
 
     def test_measurement_pairing_and_binary_binding(self):
         for field, replacement in (("run_id", "3"*32), ("runtime_markers", 1000),
@@ -228,7 +323,7 @@ class BenchTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.inspect()
 
-    def test_acquire_uses_a_private_build_and_stops_on_binary_replacement(self):
+    def test_acquire_uses_a_private_build_and_requires_inhibited_drive_readback(self):
         # No real command, affinity or device access, even when this runs on Linux.
         self.fixture()
         run_dir = self.root.resolve() / "new-run"
@@ -240,6 +335,7 @@ class BenchTests(unittest.TestCase):
                 target = args[args.index("--target-dir") + 1]
                 self.assertEqual(target, run_dir / "cargo-target")
                 name = args[args.index("-p") + 1]
+                self.assertEqual("wide-mailbox" in args, wide and name in ("esop-master", "esop-cfggen"))
                 exe = target / "release" / ("examples/probe" if "--example" in args else name)
                 exe.parent.mkdir(exist_ok=True, parents=True)
                 exe.write_text(name)
@@ -256,21 +352,68 @@ class BenchTests(unittest.TestCase):
                     (generated / name).write_bytes((self.root / name).read_bytes())
             elif action.name == "probe":
                 kwargs["stdout"].write((self.root / "probe.json").read_bytes())
-                (run_dir / "bin/esop-master").write_bytes(b"wrong bound product")
+                if replace_binary:
+                    (run_dir / "bin/esop-master").write_bytes(b"wrong bound product")
             elif "check-probe" in args:
                 kwargs["stdout"].write((self.root / "comparison.json").read_bytes())
+            elif action.name == "esop-master" and not replace_binary:
+                self.assertIn("--check-drive-identity", args)
+                self.assertIn("--inhibit-motion", args)
+                if fail_master:
+                    (run_dir / "diagnostics.json").write_bytes((self.root / "diagnostics.json").read_bytes())
+                    raise subprocess.CalledProcessError(1, command)
+                for name in ("summary.json", "diagnostics.json", "allocations.json"):
+                    (run_dir / name).write_bytes((self.root / name).read_bytes())
             else:
                 self.fail("replaced master must not run")
 
-        args = SimpleNamespace(execute_inhibited=True, interface="test", cpu=1, priority=10,
+        wide = False
+        args = SimpleNamespace(execute_inhibited=True, interface="test", cpu=1, priority=10, wide_mailbox=False,
                                cycles=1000, window_ns=50, directory=run_dir, sudo=False,
                                product=self.root / "product.json")
         mocked = dict(sys=SimpleNamespace(platform="linux"), print=lambda *a, **kw: None,
                       os=SimpleNamespace(environ={}, sched_getaffinity=lambda _: {1}),
                       Path=lambda _: SimpleNamespace(read_text=lambda: "1"),
-                      subprocess=SimpleNamespace(run=fake_run, check_output=lambda *a, **kw: "1"*40))
+                      subprocess=SimpleNamespace(run=fake_run, check_output=lambda *a, **kw: "1"*40,
+                                                 CalledProcessError=subprocess.CalledProcessError))
+        fail_master = False
+        replace_binary = True
         with patch.dict(bench["acquire"].__globals__, mocked):
             with self.assertRaisesRegex(ValueError, "binary changed before raw startup"):
                 bench["acquire"](args)
         self.assertEqual(calls, ["esop-cfggen", "probe", "esop-cfggen"])
+        self.assertFalse((run_dir / "acquisition.json").exists())
+
+        replace_binary = False
+        args.directory = run_dir = self.root.resolve() / "identity-checked"
+        with patch.dict(bench["acquire"].__globals__, mocked):
+            bench["acquire"](args)
+        manifest = bench["load"](run_dir / "acquisition.json")
+        self.assertEqual(manifest["schema_version"], "esop.inhibited-bench.v2")
+        self.assertFalse(manifest["hardware_qualified"])
+
+        args.directory = run_dir = self.root.resolve() / "wide"
+        args.wide_mailbox = wide = True
+        diag = bench["load"](self.root / "diagnostics.json")
+        diag["mailbox_limit_bytes"] = 1024
+        self.save("diagnostics.json", diag)
+        with patch.dict(bench["acquire"].__globals__, mocked):
+            bench["acquire"](args)
+        self.assertEqual(bench["load"](run_dir / "acquisition.json")["mailbox_limit_bytes"], 1024)
+        args.directory = run_dir = self.root.resolve() / "identity-failed"
+        diag = bench["load"](self.root / "diagnostics.json")
+        diag["drive_identity"]["drives"][0]["coe"][1] += 1
+        self.save("diagnostics.json", diag)
+        with patch.dict(bench["acquire"].__globals__, mocked):
+            with self.assertRaisesRegex(ValueError, "product_code mismatch"):
+                bench["acquire"](args)
+        self.assertFalse((run_dir / "acquisition.json").exists())
+
+        fail_master = True
+        args.directory = run_dir = self.root.resolve() / "identity-master-error"
+        diag["drive_identity"]["drives"][0]["errors"][1] = "Mismatch"
+        self.save("diagnostics.json", diag)
+        with patch.dict(bench["acquire"].__globals__, mocked):
+            with self.assertRaisesRegex(ValueError, "0x1018:02 product_code mismatch"):
+                bench["acquire"](args)
         self.assertFalse((run_dir / "acquisition.json").exists())
