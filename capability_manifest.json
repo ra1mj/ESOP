@@ -747,6 +747,7 @@
         "crates/esop-master-runtime/src/startup.rs",
         "crates/esop-master-runtime/src/runtime.rs",
         "crates/esop-master-runtime/tests/runtime.rs",
+        "crates/esop-master-runtime/tests/configuration_rx.rs",
         "crates/esop-master/src/main.rs",
         "crates/esop-master/src/diagnostics.rs",
         "crates/esop-master/tests/cli.rs",
@@ -764,6 +765,8 @@
         "crates/esop-ethercat-core/src/redundancy.rs",
         "crates/esop-ethercat-core/tests/redundancy.rs",
         "crates/esop-ethercat-sim/tests/redundancy.rs",
+        "crates/esop-ethercat-linux-port/tests/raw_veth.rs",
+        "scripts/test-raw-veth.sh",
         "crates/esop-master/src/raw.rs",
         "docs/ethercat-redundancy.md"
       ],

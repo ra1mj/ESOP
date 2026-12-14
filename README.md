@@ -138,6 +138,7 @@ make ci
 | `make test-portable` | macOS / Linux 的工作区测试、Clippy 和仿真探测比对，排除 Linux 专用的 eBPF 加载器 |
 | `make test-master-software` | 8 套产品配置一致性、跨 2 次 16 位周期编号回绕、三运动模式、Q1/Q2/Q4、故障、精确回放及报告导入 |
 | `make test-mcu` | MCU 端口主机测试及 ARM、RISC-V 探测库交叉构建，见[板级工程](docs/mcu-ports.md) |
+| `make test-raw-veth` | Linux 隔离网络命名空间内测试真实 AF_PACKET 收发、双口切换、恢复与虚拟从站 OP |
 | `make test-preempt-rt` | 在 Linux x86_64 主机启动隔离的 Debian RT 客体，执行禁止运动的混合总线仿真 |
 | `make test-master-soak` | Q4 的 360 万个 1 ms 周期（1 小时虚拟总线时间） |
 | `make ci` | 格式、Workspace 检查与测试、Clippy、release 构建、`no_std`、配置、协议与资格证据门禁 |

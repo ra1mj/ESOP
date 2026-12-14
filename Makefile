@@ -12,7 +12,10 @@ SOAK_CAPTURE_LIMIT ?= 100000
 
 .DEFAULT_GOAL := test-hardware-probe
 
-.PHONY: test-bench-evidence test-mcu test-preempt-rt
+.PHONY: test-bench-evidence test-mcu test-preempt-rt test-raw-veth
+test-raw-veth:
+	./scripts/test-raw-veth.sh
+
 test-bench-evidence:
 	python3 -m unittest discover -s scripts/tests -p 'test_hil_bench.py'
 

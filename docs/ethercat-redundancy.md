@@ -8,6 +8,12 @@ ESOP 的 [`RedundantPort`](../crates/esop-ethercat-core/src/redundancy.rs) 可�
 
 **不要把备用接口直接接在末端从站上当成此功能的接线方案。** [Beckhoff 的环形线缆冗余说明](https://infosys.beckhoff.com/content/1033/tc3_io_intro/1446583307.html)描述了双向发帧和断线后的分段回传。[KickCAT 的双口处理](https://github.com/leducp/KickCAT/blob/cb853f8bdb326c8ddc7da384088dda6182050f1d/lib/master/src/Link.cc#L382-L472)还对不同指令分别合并 WKC 和载荷。这里没有分段合并、反向枚举或反向 DC 延时重建。适配器若在非发送口收到当前在途帧的有效回包，会锁存 `UnexpectedReturnPath` 并停止转发。这项检查无法识别所有错误接线，接入前仍需独立核对两个方向的拓扑与站点身份。
 
+## Linux 网络栈回归
+
+在有 `iproute2`、`unshare` 和非交互 sudo 权限的独立 Linux 测试机执行 `make test-raw-veth`。[脚本](../scripts/test-raw-veth.sh)先以普通用户构建，再在全新网络命名空间执行测试。只允许初始状态含回环口的命名空间，拒绝复用已有网卡。[测试](../crates/esop-ethercat-linux-port/tests/raw_veth.rs)自行创建两对 veth，使每次请求和响应实际经过 Linux AF_PACKET。测试结束时内核销毁该命名空间。
+
+测试在主路径读取两种模拟厂商的 3 个站，切断主口对端并验证备用口能得到同样的身份，恢复载波后核对需要显式回切。随后完成启动、3 个站的对象 `0x1018:01` 读回、128 拍禁止运动的通信与有界关停。它还检查去除 FCS 的 60 字节短响应，以及超长包不会被当作完整帧接受。应用时钟与从站由模拟器提供，不能把测试耗时当作实物切换时间。
+
 ## 使用流程
 
 1. 使用[设备探测指南](motor-bringup.md)分别验证两条路径。核对位置、厂商、产品、修订号、序列号及拓扑，并确认同一时刻只有一个主站拥有总线。
