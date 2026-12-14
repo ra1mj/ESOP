@@ -31,3 +31,6 @@ esop-proto = { path = "../esop-proto" }
 [[bin]]
 name = "esop-master"
 path = "src/main.rs"
+
+[features]
+wide-mailbox = ["esop-ethercat-core/wide-mailbox"]

@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+wide-mailbox = ["esop-ethercat-core/wide-mailbox"]
+
 [dependencies]
 esop-ethercat-core = { path = "../esop-ethercat-core" }
 

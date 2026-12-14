@@ -1217,7 +1217,11 @@ mod tests {
     #[test]
     fn one_kib_object_upload_is_independent_of_the_128_byte_mailbox() {
         let source = core::array::from_fn::<_, 1024, _>(|index| index as u8);
-        let mut transfer = BoundedSdoTransfer::<1024>::new();
+        let mut transfer = BoundedSdoTransfer::<1024>::with_mailbox_payload_capacity(
+            SdoAccessPolicy::new(false),
+            122,
+        )
+        .unwrap();
         transfer.start_upload(0x2000, 1, SdoAccess::Single).unwrap();
         let mut initiate = [0; 122];
         initiate[..10].copy_from_slice(&[0, 0x30, 0x41, 0, 0x20, 1, 0, 4, 0, 0]);
@@ -1254,7 +1258,11 @@ mod tests {
     #[test]
     fn one_kib_download_has_initial_data_and_eight_bounded_segments() {
         let source = core::array::from_fn::<_, 1024, _>(|index| index as u8);
-        let mut transfer = BoundedSdoTransfer::<1024>::new();
+        let mut transfer = BoundedSdoTransfer::<1024>::with_mailbox_payload_capacity(
+            SdoAccessPolicy::new(false),
+            122,
+        )
+        .unwrap();
         transfer
             .start_download(0x2000, 1, &source, SdoAccess::Single)
             .unwrap();
@@ -1375,9 +1383,18 @@ mod tests {
 
     #[test]
     fn capacity_and_download_overflow_validation_preserve_the_previous_result() {
-        assert_eq!(SdoTransfer::new().object_capacity(), 122);
-        assert_eq!(SdoTransfer::new().mailbox_payload_capacity(), 122);
-        for capacity in [0, 9, 123, 128, usize::MAX] {
+        assert_eq!(SdoTransfer::new().object_capacity(), MAX_SDO_DATA);
+        assert_eq!(
+            SdoTransfer::new().mailbox_payload_capacity(),
+            MAX_COE_PAYLOAD_BYTES
+        );
+        for capacity in [
+            0,
+            9,
+            MAX_COE_PAYLOAD_BYTES + 1,
+            MAX_MAILBOX_BYTES,
+            usize::MAX,
+        ] {
             assert!(matches!(
                 SdoTransfer::with_mailbox_payload_capacity(SdoAccessPolicy::new(false), capacity),
                 Err(SdoError::BufferTooSmall)

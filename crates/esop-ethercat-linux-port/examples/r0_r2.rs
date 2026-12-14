@@ -227,7 +227,22 @@ impl ScenarioPort for Backend {
 }
 
 fn main() {
-    if let Err(error) = execute() {
+    // The debug 32-slave simulator keeps large by-value temporaries alive.
+    // Decide from the resolved capacity, including Cargo feature unification.
+    let result = if cfg!(debug_assertions) && esop_ethercat_core::MAX_MAILBOX_BYTES > 128 {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(execute)
+            .map_err(|e| format!("cannot start scenario thread: {e}"))
+            .and_then(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+    } else {
+        execute()
+    };
+    if let Err(error) = result {
         eprintln!("r0_r2: {error}");
         std::process::exit(1);
     }

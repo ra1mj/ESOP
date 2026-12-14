@@ -1,7 +1,7 @@
 use crate::SimError;
 
 pub const MAX_OBJECT_BYTES: usize = 1024;
-const MAILBOX: usize = 128;
+const MAILBOX: usize = esop_ethercat_core::MAX_MAILBOX_BYTES;
 const SMALL_OBJECTS: usize = 64;
 const RAM_BYTES: usize = 128;
 
@@ -400,10 +400,17 @@ impl Esc {
         u16::from_le_bytes([self.sm[index][2], self.sm[index][3]]) as usize
     }
     fn sm_enabled(&self, index: usize) -> bool {
+        // SM0/1 have dedicated mailbox arrays. A mailbox-free slave uses
+        // these same indices for PDO RAM, which must keep its own bound.
+        let capacity = if index < self.first_pdo_sm() {
+            MAILBOX
+        } else {
+            RAM_BYTES
+        };
         self.sm[index][6] & 1 != 0
             && self.sm[index][7] & 1 == 0
             && self.sm_len(index) > 0
-            && self.sm_len(index) <= RAM_BYTES
+            && self.sm_len(index) <= capacity
     }
 
     pub(crate) fn set_object(&mut self, index: u16, sub: u8, data: &[u8]) -> Result<(), SimError> {

@@ -1170,6 +1170,37 @@ fn dc_policy_defaults_hashes_and_invalid_references_are_strict() {
 }
 
 #[test]
+fn physical_mailbox_layout_respects_the_compiled_transport_limit() {
+    for size in [128, 129, 256, 1024, 1025] {
+        let fixture = Fixture::new();
+        fixture.edit_esi(|xml| {
+            xml.replacen(
+                r##"StartAddress="#x1000" DefaultSize="64""##,
+                &format!(r##"StartAddress="#x1800" DefaultSize="{size}""##),
+                1,
+            )
+            .replacen(
+                r##"StartAddress="#x1100" DefaultSize="64""##,
+                &format!(r##"StartAddress="#x1c00" DefaultSize="{size}""##),
+                1,
+            )
+        });
+        let output = fixture.output("mailbox-width");
+        let result = generate(&fixture.product, &output);
+        if size > esop_ethercat_core::MAX_MAILBOX_BYTES {
+            assert!(result.unwrap_err().to_string().contains("CapacityExceeded"));
+            assert!(!output.exists());
+        } else {
+            result.unwrap();
+            let rust = fs::read_to_string(output.join("esop_product_config.rs")).unwrap();
+            assert!(rust.contains(&format!(
+                "MailboxConfig::new(0x1800, {size}, 0x1c00, {size})"
+            )));
+        }
+    }
+}
+
+#[test]
 fn mailbox_metadata_changes_esi_semantic_and_configuration_hashes() {
     fn hashes(fixture: &Fixture, name: &str) -> (String, String) {
         let output = fixture.output(name);

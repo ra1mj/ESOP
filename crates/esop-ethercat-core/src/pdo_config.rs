@@ -436,7 +436,7 @@ pub struct PdoConfigAction {
     pub sdo_index: u16,
     pub sdo_subindex: u8,
     pub request_payload: [u8; MAX_MAILBOX_BYTES],
-    pub request_len: u8,
+    pub request_len: u16,
     pub deadline_ns: u64,
 }
 
@@ -625,7 +625,7 @@ impl<const OPS: usize> PdoConfigController<OPS> {
             sdo_index: write.index,
             sdo_subindex: write.subindex,
             request_payload,
-            request_len: request.len() as u8,
+            request_len: request.len() as u16,
             deadline_ns: now_ns
                 .saturating_add(self.request_timeout_ns)
                 .min(self.configuration_deadline_ns),

@@ -24,3 +24,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "esop-cfggen"
 path = "src/main.rs"
+
+[features]
+wide-mailbox = ["esop-ethercat-core/wide-mailbox"]

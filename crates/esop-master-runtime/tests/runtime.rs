@@ -331,6 +331,18 @@ fn pure_io_without_coe_or_dc_transfers_non_byte_aligned_bit_pdos() {
 
 #[test]
 fn eight_slave_mixed_fixed_assignment_and_configurable_network_runs_motion_and_io() {
+    // Debug builds move the full simulator and request pools by value.
+    // Use the same stack budget as the 32-slave fixture.
+    std::thread::Builder::new()
+        .name("mixed-8-slaves".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_eight_slave_mixed)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn run_eight_slave_mixed() {
     // 8 slaves:
     // - 0, 1: Configurable CiA 402 drives (DC enabled, 0 = ref clock)
     // - 2, 3: Assignment-only CoE IO slaves selecting Fixed PDO 0x1601 + 0x1a01
