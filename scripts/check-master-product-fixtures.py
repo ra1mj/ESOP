@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate all software master products and compare their seven frozen artifact sets."""
+"""Regenerate all software master products and compare their frozen artifact sets."""
 import argparse
 import os
 from pathlib import Path
@@ -142,8 +142,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cargo", default=os.environ.get("CARGO", "cargo"))
     args = parser.parse_args()
-    products = [("single-axis", ROOT / "config/examples/sim-single-axis/product.json",
-                 ROOT / "config/examples/sim-single-axis/expected")]
+    products = [(name, ROOT / f"config/examples/sim-{name}/product.json",
+                 ROOT / f"config/examples/sim-{name}/expected")
+                for name in ("single-axis", "mixed-vendor")]
     products += [(f"dual-{mode}", ROOT / "config/examples/sim-r0-r2" /
                  ("product.json" if mode == "csp" else f"product-{mode}.json"),
                  ROOT / f"config/examples/sim-r0-r2/expected/{mode}")
@@ -164,7 +165,7 @@ def main():
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                         str(consumer), "-o", str(executable)], check=True)
         subprocess.run([str(executable)], check=True)
-    print("all seven software master product sets match their frozen artifacts")
+    print(f"all {len(products)} software master product sets match their frozen artifacts")
 
 
 if __name__ == "__main__":

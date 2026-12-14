@@ -208,8 +208,7 @@ fn runtime_rejects_wrong_domain_image_and_target_phase_without_partial_output() 
     assert_eq!(target.output(), &[9; 3]);
 }
 
-#[test]
-fn same_domain_can_copy_between_distinct_slaves_without_aliasing() {
+fn same_domain_plan() -> SlaveCopyPlan {
     let mut registry = DomainRegistry::<1, 3, 2>::new();
     registry
         .register_domain(DomainConfig::new(5, 0x3000, 0, 5, 2, 0))
@@ -245,7 +244,69 @@ fn same_domain_can_copy_between_distinct_slaves_without_aliasing() {
         )
         .unwrap();
     registry.activate::<2>(250_000).unwrap();
-    let plan = SlaveCopyPlan::build(&registry, src, dst, flag, 0xFF).unwrap();
+    SlaveCopyPlan::build(&registry, src, dst, flag, 0xFF).unwrap()
+}
+
+#[test]
+fn full_domain_copy_requires_the_whole_generation_including_output_wkc() {
+    let inputs_only = same_domain_plan();
+    let mut plans = SlaveCopyPlanSet::<1>::new();
+    plans.push(inputs_only).unwrap();
+    plans.require_full_domain_wkc();
+    let full = plans.plans()[0];
+    let mut domain = Domain::<5, 2>::new(0x3000);
+    for (index, offset, len) in [(11, 0, 2), (12, 2, 3)] {
+        domain
+            .add_segment(DomainSegment {
+                datagram_index: index,
+                input_offset: offset,
+                len,
+                expected_wkc: 1,
+            })
+            .unwrap();
+    }
+    for (cycle, read_wkc, write_wkc) in [(1, 1, 1), (3, 1, 0), (5, 0, 2), (7, 1, 1)] {
+        let generation = cycle as u16;
+        domain.begin_receive(generation).unwrap();
+        domain
+            .stage_datagram(
+                generation,
+                DatagramHeader::new(Command::Lrd, 11, 0x3000, 2),
+                &[7, 8],
+                read_wkc,
+            )
+            .unwrap();
+        domain
+            .stage_datagram(
+                generation,
+                DatagramHeader::new(Command::Lwr, 12, 0x3002, 3),
+                &[0; 3],
+                write_wkc,
+            )
+            .unwrap();
+        let valid = read_wkc == 1 && write_wkc == 1;
+        assert_eq!(domain.finish_receive(generation, cycle).unwrap(), valid);
+        assert_eq!(
+            inputs_only
+                .apply_within_domain(&mut domain, cycle)
+                .unwrap()
+                .status,
+            SlaveCopyStatus::InvalidSource
+        );
+        let copied = full.apply_within_domain(&mut domain, cycle).unwrap();
+        if valid {
+            assert_eq!(copied.status, SlaveCopyStatus::Valid);
+            assert_eq!(domain.output(), &[0, 0, 7, 8, 1]);
+        } else {
+            assert_eq!(copied.status, SlaveCopyStatus::InvalidSource);
+            assert_eq!(domain.output(), &[0, 0, 0xff, 0xff, 0]);
+        }
+    }
+}
+
+#[test]
+fn same_domain_can_copy_between_distinct_slaves_without_aliasing() {
+    let plan = same_domain_plan();
     let mut domain = Domain::<5, 1>::new(0x3000);
     domain
         .add_segment(DomainSegment {
@@ -271,6 +332,16 @@ fn same_domain_can_copy_between_distinct_slaves_without_aliasing() {
         )
         .unwrap();
     assert!(domain.finish_receive(1, 1).unwrap());
+    let mut full = SlaveCopyPlanSet::<1>::new();
+    full.push(plan).unwrap();
+    full.require_full_domain_wkc();
+    assert_eq!(
+        full.plans()[0]
+            .apply_within_domain(&mut domain, 1)
+            .unwrap()
+            .status,
+        SlaveCopyStatus::InvalidSource
+    );
     assert_eq!(
         plan.apply_within_domain(&mut domain, 1).unwrap().status,
         SlaveCopyStatus::Valid
