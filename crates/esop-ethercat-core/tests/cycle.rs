@@ -1633,3 +1633,44 @@ fn expired_receive_can_reuse_index_only_after_deadline_and_emits_diagnostic() {
         .unwrap();
     assert_eq!(master.rx_entry(12).generation, 2);
 }
+
+#[test]
+fn cyclic_empty_poll_retry_is_generation_scoped_and_bounded_on_a_frozen_clock() {
+    struct LatePort {
+        polls: usize,
+        ready_on: usize,
+    }
+    impl EthercatPort for LatePort {
+        type Error = PortError;
+        fn link_state(&self) -> LinkState {
+            LinkState::Up
+        }
+        fn now_ns(&self) -> u64 {
+            0
+        }
+        fn tx_submit(&mut self, _: &[u8]) -> Result<(), PortError> {
+            Ok(())
+        }
+        fn rx_poll(&mut self, dst: &mut [u8; MTU]) -> Result<RxPoll, PortError> {
+            self.polls += 1;
+            if self.polls != self.ready_on {
+                return Ok(RxPoll::Empty);
+            }
+            let (frame, len) = response_frame(64, &[1, 2]);
+            dst[..len].copy_from_slice(&frame[..len]);
+            Ok(RxPoll::Frame(len))
+        }
+    }
+    for (gen_id, ready_on, polls, frames) in [(42, 3, 4, 1), (42, 10, 5, 0), (41, 3, 1, 0)] {
+        let mut config = MasterConfig::new([0xff; 6], [0; 6]);
+        config.rx_empty_retries = 4;
+        let mut master = EthercatMaster::<2, MTU>::new(config);
+        arm_response(&mut master, 64, gen_id, 2);
+        let mut port = LatePort { polls: 0, ready_on };
+        let report = master.cycle_receive(&mut port, &mut [0; MTU], 42).unwrap();
+        assert_eq!(port.polls, polls);
+        assert_eq!(report.parsed_datagrams, frames);
+        assert_eq!(report.received_frames, frames);
+        assert!(!report.budget_exhausted);
+    }
+}

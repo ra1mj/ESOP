@@ -42,9 +42,18 @@ pub struct MasterStartupConfig {
     pub configuration_timeout_ns: u64,
     pub request_timeout_ns: u64,
     pub rx_poll_limit: u16,
+    /// Extra non-blocking polls while a cyclic response is still on the wire.
+    pub rx_empty_retries: u16,
 }
 
 impl MasterStartupConfig {
+    pub(crate) fn engine_config(self) -> MasterConfig {
+        MasterConfig {
+            rx_empty_retries: self.rx_empty_retries,
+            ..MasterConfig::new(self.destination_mac, self.source_mac)
+        }
+    }
+
     pub const fn new() -> Self {
         Self {
             station_base: DEFAULT_STATION_BASE,
@@ -56,6 +65,7 @@ impl MasterStartupConfig {
             configuration_timeout_ns: 10_000_000_000,
             request_timeout_ns: 20_000_000,
             rx_poll_limit: 128,
+            rx_empty_retries: 0,
         }
     }
 }
@@ -239,7 +249,7 @@ impl<
             .map_err(MasterStartupError::Control)?;
 
         let master = EthercatMaster::<8, MAX_ETHERNET_FRAME_LEN>::new_with_bus_transit_count(
-            MasterConfig::new(config.destination_mac, config.source_mac),
+            config.engine_config(),
             SLAVES as u16,
         );
 
@@ -789,7 +799,9 @@ impl<
                 procbuf,
                 self.boot_id,
             )
-            .map_err(MasterStartupError::Activation)?;
+            .map_err(MasterStartupError::Activation)?
+            // build_domain_storage installs all product datagrams as segments.
+            .with_full_domain_copy_wkc();
 
         let mut sdo_bank = SdoRequestBank::<SLAVES, SDO_REQUESTS, SDO_BYTES>::new();
         for (slot, slave) in self.product.slaves.iter().enumerate() {

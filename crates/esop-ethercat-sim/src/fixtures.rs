@@ -87,6 +87,26 @@ pub const fn extended_drive(serial: u32, requesting_id: u16) -> SlaveConfig {
 pub const fn extended_dual_axis_io() -> [SlaveConfig; 3] {
     [extended_drive(1, 0x41), extended_drive(2, 0x42), io()]
 }
+
+/// Synthetic second vendor. Deliberately share the product code and low
+/// vendor word with the first drive to exercise full-width identity checks.
+pub static ALTERNATE_DRIVE_SII: [u16; 256] = {
+    let mut rom = EXTENDED_DRIVE_SII;
+    rom[0x09] = 0x5a17;
+    rom
+};
+
+pub const fn alternate_drive(serial: u32, requesting_id: u16) -> SlaveConfig {
+    SlaveConfig {
+        sii: &ALTERNATE_DRIVE_SII,
+        ..extended_drive(serial, requesting_id)
+    }
+}
+
+pub const fn mixed_vendor_dual_axis_io() -> [SlaveConfig; 3] {
+    [extended_drive(1, 0x41), alternate_drive(2, 0x42), io()]
+}
+
 pub static EXTENDED_DRIVE_SII: [u16; 256] = [
     0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0xe500, 0x0000, 0x4020, 0x0000,
     0x0001, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,

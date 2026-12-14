@@ -186,6 +186,9 @@ pub struct MasterConfig {
     pub rx_budget_frames: usize,
     pub rx_budget_bytes: usize,
     pub rx_budget_ns: u64,
+    /// Additional empty polls allowed for a current in-flight generation.
+    /// Time, frame, and byte budgets remain independent hard limits.
+    pub rx_empty_retries: u16,
 }
 
 impl MasterConfig {
@@ -196,6 +199,7 @@ impl MasterConfig {
             rx_budget_frames: 8,
             rx_budget_bytes: 8 * MAX_ETHERNET_FRAME_LEN,
             rx_budget_ns: 50_000,
+            rx_empty_retries: 0,
         }
     }
 }
@@ -877,11 +881,20 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
         }
 
         let mut poll_attempts = 0;
+        let mut idle_left = self.config.rx_empty_retries;
         while poll_attempts < self.config.rx_budget_frames
             && report.received_bytes < self.config.rx_budget_bytes
             && port.now_ns() < deadline_ns
         {
             let poll = port.rx_poll(scratch).map_err(CycleError::Port)?;
+            if poll == RxPoll::Empty
+                && idle_left > 0
+                && self.rx_index.awaiting_generation(generation)
+            {
+                idle_left -= 1;
+                core::hint::spin_loop();
+                continue;
+            }
             poll_attempts += 1;
             let length = match poll {
                 RxPoll::Empty => break,

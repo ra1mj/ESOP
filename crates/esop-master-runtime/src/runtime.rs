@@ -14,7 +14,7 @@ use esop_ethercat_core::{
     EscRegisterRequestStatus, EthercatMaster, EthercatPort, EthercatState,
     ExplicitRecoveryDiagnosticEvent, ExplicitRecoveryDiagnostics, ExplicitRecoveryKind,
     ExplicitRecoveryResult, ExplicitRecoveryStatus, FramePlan, MAX_ESC_FMMUS,
-    MAX_ESC_SYNC_MANAGERS, MailboxError, MasterConfig, PdoDirection, PdoEntry, PdoError,
+    MAX_ESC_SYNC_MANAGERS, MailboxError, PdoDirection, PdoEntry, PdoError,
     ReconfigureSlaveController, ReconfigureSlaveError, ReconfigureSlaveHandle,
     ReconfigureSlavePhase, RescanError, RescanHandle, ScheduledDomainBank, ScheduledDomainError,
     ScheduledProcessFrameError, ScheduledProcessImageDomainEntry, ScheduledProcessInputEntry,
@@ -351,7 +351,7 @@ impl<
         .map_err(MasterRuntimeError::CycleOwner)?;
 
         let mut master = EthercatMaster::<8, MAX_ETHERNET_FRAME_LEN>::new_with_bus_transit_count(
-            MasterConfig::new(startup_config.destination_mac, startup_config.source_mac),
+            startup_config.engine_config(),
             SLAVES as u16,
         );
         let (dc, _) = build_cyclic_dc(product, startup_config.dc_datagram_index)
@@ -751,6 +751,18 @@ impl<
         &mut self,
         port: &mut P,
         now_ns: u64,
+        inputs: CycleInputs<AXES>,
+    ) -> Result<MasterCycleOutcome<P::Error, DOMAINS>, MasterCycleError<P::Error, DOMAINS>> {
+        self.run_cycle_at(port, now_ns, now_ns, inputs)
+    }
+
+    /// Anchor phase deadlines to the scheduled release. A late wakeup must
+    /// not move the deadline forward. DC samples still use actual port time.
+    pub fn run_cycle_at<P: EthercatPort>(
+        &mut self,
+        port: &mut P,
+        release_ns: u64,
+        now_ns: u64,
         mut inputs: CycleInputs<AXES>,
     ) -> Result<MasterCycleOutcome<P::Error, DOMAINS>, MasterCycleError<P::Error, DOMAINS>> {
         if self.shutdown_deadline_ns.is_some() {
@@ -758,7 +770,10 @@ impl<
             inputs.targets = [None; AXES];
         }
         let period = self.product.metadata.base_period_ns;
-        let budget = self.product.metadata.deadline_ns;
+        let deadline = release_ns
+            .min(now_ns)
+            .saturating_add(self.product.metadata.deadline_ns);
+        inputs.deadline_met &= now_ns >= release_ns && now_ns < deadline;
         let generation = self.next_generation;
         // Cyclic generations span all 16 bits, including zero. The next
         // receive must use precisely the generation armed by this TX.
@@ -793,8 +808,8 @@ impl<
                     &mut self.controls,
                     &mut services,
                     generation,
-                    now_ns + budget,
-                    now_ns + budget,
+                    deadline,
+                    deadline,
                 )
                 .map_err(MasterCycleError::Service)?
         };
@@ -938,7 +953,7 @@ impl<
                     self.primary_domain_id,
                     &self.outputs,
                     &mut self.fault_reset,
-                    now_ns + budget,
+                    deadline,
                 )
                 .map_err(MasterCycleError::StopCycle)?
         } else if let Some(controlled) = self.controlled_stop.as_mut() {
@@ -952,7 +967,7 @@ impl<
                     &mut self.setpoint_guards,
                     &self.cyclic_limits,
                     controlled,
-                    now_ns + budget,
+                    deadline,
                 )
                 .map_err(MasterCycleError::StopCycle)?
         } else {
@@ -965,7 +980,7 @@ impl<
                     &inputs.targets,
                     &mut self.setpoint_guards,
                     &self.cyclic_limits,
-                    now_ns + budget,
+                    deadline,
                 )
                 .map_err(MasterCycleError::StopCycle)?
         };
