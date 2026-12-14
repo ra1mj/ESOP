@@ -8,6 +8,7 @@ extern "C" {
 
 /* Link exactly one adapter. Call the matching init once after board clocks
  * are stable. Use a unicast MAC and a dedicated, isolated network. */
+/* Pass UINT32_MAX to look for one LAN8742 strapped address on MDIO. */
 int32_t esop_nucleo_init(const uint8_t mac[6], uint32_t tim2_input_hz, uint32_t phy_address);
 int32_t esop_hpm6750_init(const uint8_t mac[6]);
 

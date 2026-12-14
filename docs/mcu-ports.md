@@ -9,7 +9,7 @@
 | [NUCLEO-H743ZI](https://www.st.com/en/evaluation-tools/nucleo-h743zi.html) | STM32H743ZI、LAN8742 RMII、TIM2 1 MHz | [板级代码](../ports/mcu/boards/nucleo_h743zi.c)使用 [STM32H7xx HAL v1.11.7](https://github.com/STMicroelectronics/stm32h7xx-hal-driver/blob/v1.11.7/Src/stm32h7xx_hal_eth.c) |
 | [HPM6750EVK2](https://hpm-sdk.readthedocs.io/en/v1.13.0/boards/hpm6750evk2/README_en.html) | CPU0、ENET1、RTL8201 RMII、MCHTMR0 | [板级代码](../ports/mcu/boards/hpm6750evk2.c)使用 [HPM SDK v1.13.0 ENET](https://github.com/hpmicro/hpm_sdk/blob/v1.13.0/drivers/src/hpm_enet_drv.c) |
 
-**当前证据限于软件。** 主机测试通过三个虚拟 ESC 验证了广播读取和故障返回。两个目标均完成 Rust 构建、厂商 SDK 驱动和适配层 C 交叉编译、可重定位链接。板载启动、实物收发、DMA 一致性、PHY 协商、真实 DC 精度、周期抖动与 WCET 均待验证。此端口未获得硬件或功能安全资格。
+**当前证据限于软件。** 主机测试通过三个虚拟 ESC 验证了广播读取和故障返回。两块板均完成 Rust 与 C 交叉编译、厂商启动代码和驱动静态链接，生成了三种只读探测固件。板载启动、实物收发、DMA 一致性、PHY 协商、真实 DC 精度、周期抖动与 WCET 均待验证。此端口未获得硬件或功能安全资格。
 
 ## 1. 无开发板验证
 
@@ -30,7 +30,7 @@ done
 
 ### 与厂商 SDK 一起编译
 
-[检查脚本](../ports/mcu/checks/verify-sdk.sh)使用 Clang、LLD、llvm-nm 和 Newlib 头文件。已验证 LLVM 23。Apple 自带 Clang 可能没有 RISC-V 后端。可用 `CLANG`、`LD_LLD`、`LLVM_NM` 指定可执行文件。请把下列路径替换为本机 SDK 位置。
+[构建与检查脚本](../ports/mcu/checks/verify-sdk.sh)使用 Bash、CMake、Python 3.8+、Clang、LLD、llvm-nm 和 Newlib 头文件。已验证 LLVM 23。Apple 自带 Clang 可能没有 RISC-V 后端。可用 `CLANG`、`LD_LLD`、`LLVM_NM` 指定可执行文件。请把下列路径替换为本机 SDK 源码目录，包含启动代码、驱动源码和头文件。
 
 ```sh
 export STM_HAL=/opt/stm32h7xx-hal-driver
@@ -44,7 +44,23 @@ ports/mcu/checks/verify-sdk.sh
 
 除表中版本外，检查使用 [CMSIS-Device-H7 v1.10.8](https://github.com/STMicroelectronics/cmsis-device-h7/tree/v1.10.8)、[CMSIS-Core 5.9.0](https://github.com/ARM-software/CMSIS_5/tree/5.9.0/CMSIS/Core/Include)、[LAN8742 头文件](https://github.com/STMicroelectronics/stm32-lan8742/blob/1ce7c19488f0f6d44a2c1dc7033a23e88cd0bbc8/lan8742.h)和 Newlib 4.5.0。厂商源码由各 SDK 提供。
 
-检查脚本用 `ld.lld -r` 把 Rust 探测库、板级 C 文件与官方 ETH/ENET 驱动链接为 `target/sdk/stm32.o` 和 `target/sdk/hpm6750.o`。脚本还编译 HPM PHY 适配和 RTL8201 驱动，并校验 ESOP 与以太网驱动符号已解析。`*.undefined` 会列出仍应由应用提供的时钟、GPIO、BSP 与链接脚本符号。请在板级应用中完成最终链接，勿直接烧录这些对象。`checks/stm32h7xx_hal_conf.h` 只供交叉检查。
+脚本先用 `ld.lld -r` 检查 Rust 探测库、板级 C 文件和官方 ETH/ENET 驱动的接口，再加入[独立主程序](../ports/mcu/firmware/main.c)、启动代码、时钟、GPIO 和板级配置完成静态链接。`*.undefined` 仅记录中间对象等待 BSP 解析的符号，最终 ELF 须零未解析符号。脚本不会连接开发板、下载固件或操作网口。
+
+### 三种只读探测固件
+
+每种固件在 `ports/mcu/target/sdk/` 生成同名的 `.elf`、`.map` 和 `.bin`。二进制文件包含厂商实现，留在本机构建目录。以下是链接布局，实物使用前仍须确认开发板修订版、供电、引脚、存储器与启动模式。
+
+| 文件前缀 | 物理镜像起点 | 启动机制 |
+| --- | --- | --- |
+| `nucleo-h743zi` | `0x08000000` | [ST CMSIS 启动向量](https://github.com/STMicroelectronics/cmsis-device-h7/blob/v1.10.8/Source/Templates/gcc/startup_stm32h743xx.s)、[应用链接脚本](../ports/mcu/firmware/nucleo.ld)、LDO、复位 HSI 64 MHz、SysTick、自动查找唯一 MDIO 地址 |
+| `hpm6750evk2-ram` | `0x00000000` | [厂商 RAM 布局](https://github.com/hpmicro/hpm_sdk/blob/v1.13.0/soc/HPM6700/HPM6750/toolchains/gcc/ram.ld)，CPU0 ILM 调试镜像，掉电不保留 |
+| `hpm6750evk2-xip` | `0x80000000` | [厂商 XIP 布局](https://github.com/hpmicro/hpm_sdk/blob/v1.13.0/soc/HPM6700/HPM6750/toolchains/gcc/flash_xip.ld)，16 MiB 板载 NOR，ROM 配置偏移 `0x400`，启动头偏移 `0x1000`，入口 `0x80003000` |
+
+HPM 两种固件使用 SDK 的 CPU0 启动、板级初始化和 16 KiB 非缓存区。探测镜像关闭 D-cache，指定 16 KiB 栈，不分配堆。板上控制台关闭，BSP 启动报错的格式串地址保存在 `esop_bsp_message`。STM32 镜像同样保持 D-cache 关闭。
+
+[镜像检查器](../ports/mcu/checks/image.py)逐项核验 ELF32 机器类型、浮点 ABI、入口、关键符号和 DMA 布局。它按物理装载地址拼接各段，用 `0xff` 填补空隙并输出 SHA-256。STM32 额外检查栈顶、复位向量和 SysTick 向量。HPM XIP 检查 Boot ROM 选项、固件表和覆盖对齐空隙的固件长度，保留最前面 1 KiB 空隙。不要用遗漏此前缀的裸二进制替换生成的镜像。
+
+独立程序初始化后等待 PHY，限 5 秒或 100,000 次状态读取，先到为准。满足链路条件后仅执行一次探测并停留在调试循环。从调试器查看 `esop_probe_result`。正数及 `-1` 到 `-6` 的含义见下文。`-100` 表示正在初始化，`-101` 表示初始化失败，`-102` 表示等待链路或响应，`-103` 表示 HPM BSP 报错，`-104` 表示 PHY 状态读取异常。上述时限不涵盖厂商的启动及阻塞式外设操作。
 
 ## 2. 板级集成
 
@@ -52,7 +68,7 @@ ports/mcu/checks/verify-sdk.sh
 
 1. 在 STM32CubeH7 的 STM32H743xx 工程中启用 ETH、GPIO、RCC 模块。设置 `USE_HAL_ETH_REGISTER_CALLBACKS=0`。编入 `boards/nucleo_h743zi.c`，加入 LAN8742 头文件目录。适配层已实现 ETH MSP、RX 分配与回收回调，必须独占 ETH、TIM2、MPU 区域 15 和相关引脚。删除同一 MAC 的自动生成回调与 LwIP 收发任务。引脚参见 [ST NUCLEO-H743ZI RMII 示例](https://github.com/STMicroelectronics/STM32CubeH7/blob/v1.13.1/Projects/NUCLEO-H743ZI/Applications/LwIP/LwIP_HTTP_Server_Netconn_RTOS/Src/ethernetif.c)。
 2. 从应用其余 RAM 区域排除 `[0x30000000, 0x30004000)`。在应用链接脚本之后追加 `-T ports/mcu/boards/nucleo_h743zi.ld`，检查 map 中 `.esop_eth` 位于 D2 SRAM1，默认 4 TX + 4 RX 时占 12,480 字节。描述符与帧缓冲均放在此 16 KiB 区域，禁用执行和缓存，避免 DTCM 对 ETH DMA 不可见的问题。
-3. 保持 D-cache 关闭，先完成 HAL、SysTick、系统时钟配置。调用 `esop_nucleo_init(mac, tim2_input_hz, phy_address)`，成功后才可开启 D-cache。`tim2_input_hz` 使用 APB1 分频与 TIMPRE 生效后的实际 TIM2 输入频率，必须能整除到 1 MHz。`phy_address` 使用该板 LAN8742 的实际 MDIO 地址。初始化核对 SMR 地址，链路采样读取两次 BSR 和一次 PHYSCSR。
+3. 保持 D-cache 关闭，先完成 HAL、SysTick、系统时钟配置。调用 `esop_nucleo_init(mac, tim2_input_hz, phy_address)`，成功后才可开启 D-cache。`tim2_input_hz` 使用 APB1 分频与 TIMPRE 生效后的实际 TIM2 输入频率，必须能整除到 1 MHz。`phy_address` 可指定 LAN8742 的实际 MDIO 地址，或传 `UINT32_MAX` 通过 SMR 查找唯一地址。链路采样读取两次 BSR 和一次 PHYSCSR。
 4. 为 Cortex-M7 工程匹配硬浮点 ABI。ETH 使用 HAL 轮询启动。TX 通过 `HAL_ETH_Transmit_IT` 提交，ETH 中断保持关闭。下一次提交前轮询 `HAL_ETH_ReleaseTxPacket`，仅在 OWN 位和 HAL 的 PacketAddress 均释放后复用。RX 回调在 HAL 重建描述符前完成复制与回收。
 
 ### HPM6750EVK2

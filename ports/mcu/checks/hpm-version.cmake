@@ -1,0 +1,5 @@
+include("${HPM_SDK_BASE}/cmake/version.cmake")
+if(NOT PROJECT_VERSION STREQUAL "1.13.0")
+  message(FATAL_ERROR "Probe firmware targets HPM SDK 1.13.0")
+endif()
+configure_file("${HPM_SDK_BASE}/hpm_sdk_version.h.in" "${OUT_FILE}" @ONLY)

@@ -120,7 +120,7 @@ void HAL_ETH_RxLinkCallback(void **start, void **end, uint8_t *buf, uint16_t len
 
 int32_t esop_nucleo_init(const uint8_t mac[6], uint32_t tim2_input_hz, uint32_t phy_address)
 {
-    if (ready || !mac || (mac[0] & 1U) || phy_address > 31 ||
+    if (ready || !mac || (mac[0] & 1U) || (phy_address > 31 && phy_address != UINT32_MAX) ||
         tim2_input_hz < TIMER_HZ || tim2_input_hz % TIMER_HZ || configure_dma()) {
         return ESOP_FAULT;
     }
@@ -144,9 +144,18 @@ int32_t esop_nucleo_init(const uint8_t mac[6], uint32_t tim2_input_hz, uint32_t 
     eth.Init.RxBuffLen = SLOT;
     if (HAL_ETH_Init(&eth) != HAL_OK) return ESOP_FAULT;
     HAL_ETH_SetMDIOClockRange(&eth);
-    uint32_t mode;
-    if (HAL_ETH_ReadPHYRegister(&eth, phy, LAN8742_SMR, &mode) != HAL_OK ||
-        mode == 0xffffU || (mode & LAN8742_SMR_PHY_ADDR) != phy) return ESOP_FAULT;
+    /* Match the strapped address in Special Modes. Reject ambiguous responses. */
+    unsigned matches = 0;
+    for (uint32_t address = 0; address < 32; ++address) {
+        if (phy_address != UINT32_MAX && address != phy_address) continue;
+        uint32_t mode;
+        if (HAL_ETH_ReadPHYRegister(&eth, address, LAN8742_SMR, &mode) == HAL_OK &&
+            mode != 0 && mode != 0xffffU && (mode & LAN8742_SMR_PHY_ADDR) == address) {
+            phy = address;
+            ++matches;
+        }
+    }
+    if (matches != 1) return ESOP_FAULT;
     ETH_MACConfigTypeDef config;
     if (HAL_ETH_GetMACConfig(&eth, &config) != HAL_OK) return ESOP_FAULT;
     config.DuplexMode = ETH_FULLDUPLEX_MODE;

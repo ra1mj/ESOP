@@ -55,3 +55,57 @@ for board in stm32 hpm6750; do
     echo "$board partial link passed. Remaining BSP symbols:"
     cat "$out/$board.undefined"
 done
+
+# Bootable-layout sample builds. No hardware or flash access is performed.
+arm_objects=("$out/nucleo.o" "$out/stm-eth.o")
+"$cc" --target="$arm" -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard \
+    -c "$STM_DEVICE/Source/Templates/gcc/startup_stm32h743xx.s" -o "$out/st-start.o"
+for source in "$STM_HAL/Src/"stm32h7xx_hal{,_gpio,_cortex,_rcc}.c \
+              "$STM_DEVICE/Source/Templates/system_stm32h7xx.c"; do
+    object="$out/${source##*/}.o"
+    "$cc" "${st[@]}" -DUSE_PWR_LDO_SUPPLY -c "$source" -o "$object"
+    arm_objects+=("$object")
+done
+"$cc" "${st[@]}" -Iboards -Wall -Wextra -Werror -c firmware/main.c -o "$out/st-main.o"
+"$ld" --fatal-warnings --gc-sections -T firmware/nucleo.ld -T boards/nucleo_h743zi.ld \
+    "$out/st-start.o" "$out/st-main.o" "${arm_objects[@]}" \
+    "target/$arm/release/examples/libbus_probe.a" -Map="$out/nucleo-h743zi.map" -o "$out/nucleo-h743zi.elf"
+python3 checks/image.py "$out/nucleo-h743zi.elf" "$nm"
+
+soc="$HPM_SDK_BASE/soc/HPM6700/HPM6750"
+cmake -DHPM_SDK_BASE="$HPM_SDK_BASE" -DOUT_FILE="$out/hpm_sdk_version.h" -P checks/hpm-version.cmake
+hpm+=(-I"$out" -isystem "$HPM_SDK_BASE/arch/riscv/l1c" -fno-delete-null-pointer-checks
+      -DBOARD_SHOW_CLOCK=0 -DBOARD_SHOW_BANNER=0 -DNO_BOARD_TIMER_SUPPORT=1
+      -DCONFIG_DISABLE_GLOBAL_IRQ_ON_STARTUP=1 -DCONFIG_NOT_ENABLE_DCACHE=1)
+"$cc" "${hpm[@]}" -Iboards -Wall -Wextra -Werror -c firmware/main.c -o "$out/hpm-main.o"
+
+for mode in ram xip; do
+    link=ram
+    extra=(-UFLASH_XIP)
+    sources=("$HPM_SDK_BASE/boards/hpm6750evk2/"{board,clock,pinmux}.c
+        "$soc/"{system,hpm_clock_drv,hpm_sysctl_drv}.c
+        "$soc/toolchains/"{reset.c,trap.c,gcc/start.S,gcc/initfini.c}
+        "$HPM_SDK_BASE/drivers/src/"hpm_{gpio,pmp,pllctl,pcfg}_drv.c
+        "$HPM_SDK_BASE/arch/riscv/l1c/hpm_l1c_drv.c")
+    if [[ "$mode" == xip ]]; then
+        link=flash_xip
+        extra=(-DFLASH_XIP=1)
+        sources+=("$soc/boot/hpm_bootheader.c")
+    fi
+    objects=("$out/"{evk2,hpm-enet,phy,rtl8201,hpm-main}.o)
+    for source in "${sources[@]}"; do
+        object="$out/$mode-${source##*/}.o"
+        # The BSP's optional printf output is redirected to a debugger mailbox.
+        "$cc" "${hpm[@]}" "${extra[@]}" -DNDEBUG -Dprintf=esop_bsp_report -Wno-format \
+            -c "$source" -o "$object"
+        objects+=("$object")
+    done
+    # Include alignment gaps in the boot header's firmware extent.
+    prefix="$out/hpm6750evk2-$mode"
+    "$ld" --fatal-warnings --no-relax --gc-sections --defsym=_flash_size=16777216 \
+        --defsym=_noncacheable_size=16384 --defsym=_stack_size=16384 --defsym=_heap_size=0 \
+        -T "$soc/toolchains/gcc/$link.ld" --defsym=__fw_size__=__last_addr__-_start \
+        "${objects[@]}" "target/$rv/release/examples/libbus_probe.a" \
+        -Map="$prefix.map" -o "$prefix.elf"
+    python3 checks/image.py "$prefix.elf" "$nm"
+done
