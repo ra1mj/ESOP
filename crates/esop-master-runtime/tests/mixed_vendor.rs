@@ -210,3 +210,75 @@ fn mixed_vendor_dual_axis_io_verifies_online_sii_coe_feedback_and_shutdown() {
     }
     panic!("shutdown did not settle within the configured budget");
 }
+
+#[test]
+fn late_release_cannot_extend_the_current_cycle_budget() {
+    let mut bus = VirtualBus::<3>::new(fixtures::mixed_vendor_dual_axis_io()).unwrap();
+    let product = &mixed::PRODUCT_CONFIG;
+    let mut master = startup();
+    master
+        .run_until_ready(&mut bus, 12_000, |p, dt| p.advance_by(dt))
+        .unwrap();
+    let procbuf = ProcBuf::<2, 16, 2, 64>::new(product.metadata.robot_id, BOOT);
+    let mut ready = master.finish::<8, 1024, 16, 64, 64, 8>(&procbuf).unwrap();
+    let mut storage = ready.build_domain_storage::<512, 4>().unwrap();
+    let period = product.metadata.base_period_ns;
+    bus.advance_by(period).unwrap();
+    let origin = bus.now_ns();
+    let mut runtime = ready
+        .bind(
+            &mut storage,
+            &procbuf,
+            &mut bus,
+            origin,
+            MasterRuntimeConfig::standard(),
+        )
+        .unwrap();
+    for _ in 0..48 {
+        bus.advance_by(period).unwrap();
+        let now = bus.now_ns();
+        runtime
+            .run_cycle_at(&mut bus, now, now, CycleInputs::standby())
+            .unwrap();
+    }
+    assert!(runtime.snapshot().gates_ready);
+    runtime
+        .request_motion_permit(
+            MotionPermit {
+                boot_id: BOOT,
+                source_id: 1,
+                permit_epoch: 1,
+                sequence: 1,
+                expires_at_ns: bus.now_ns() + 100 * period,
+                axis_mask: 3,
+                authority: 1,
+                reserved: [0; 3],
+                policy_version: product.metadata.policy_version,
+            },
+            bus.now_ns(),
+        )
+        .unwrap();
+    assert!(runtime.snapshot().motion_permit_active);
+    // The driver wakes exactly at the deadline. A relative budget starting
+    // at this point would erroneously grant the entire period once more.
+    let release = bus.now_ns() + period;
+    let now = release + product.metadata.deadline_ns;
+    bus.advance_to(now).unwrap();
+    let before = bus.statistics();
+    let error = runtime
+        .run_cycle_at(&mut bus, release, now, CycleInputs::standby())
+        .unwrap_err();
+    assert!(
+        matches!(error, esop_master_runtime::MasterCycleError::InvalidRelease {
+        deadline_ns, observed_ns, ..
+    } if deadline_ns == now && observed_ns == now)
+    );
+    assert_eq!(bus.statistics(), before);
+    assert!(!runtime.snapshot().gates_ready);
+    assert!(!runtime.snapshot().motion_permit_active);
+    assert_eq!(runtime.snapshot().lifecycle_state, LifecycleState::Stopping);
+    runtime.begin_shutdown(now, now + 20 * period).unwrap();
+    // The previous process generation is still armed for this stop attempt.
+    let _ = runtime.step_shutdown(&mut bus, now).unwrap();
+    assert_eq!(runtime.snapshot().cycle, 49);
+}

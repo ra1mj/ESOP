@@ -141,6 +141,12 @@ pub enum MasterRuntimeError<E> {
 
 #[derive(Debug)]
 pub enum MasterCycleError<E, const DOMAINS: usize = 1> {
+    /// No frame was submitted and the armed generation was not consumed.
+    InvalidRelease {
+        release_ns: u64,
+        observed_ns: u64,
+        deadline_ns: u64,
+    },
     MissingPrimaryDomain,
     Service(ScheduledProductionServiceCycleError<E, DOMAINS>),
     CycleOwner(ScheduledProductionCycleError),
@@ -770,14 +776,27 @@ impl<
             inputs.targets = [None; AXES];
         }
         let period = self.product.metadata.base_period_ns;
-        let deadline = release_ns
-            .min(now_ns)
-            .saturating_add(self.product.metadata.deadline_ns);
-        inputs.deadline_met &= now_ns >= release_ns && now_ns < deadline;
+        let deadline = release_ns.saturating_add(self.product.metadata.deadline_ns);
+        let observed_ns = now_ns.max(port.now_ns());
+        if now_ns < release_ns || observed_ns >= deadline {
+            const BUDGET_FAULT: u32 = 0x4255_0001;
+            let cycle = self.master.cycle_number();
+            self.guard
+                .update_gate(GateId::Budget, false, cycle, BUDGET_FAULT);
+            if self.guard.state() == LifecycleState::Active {
+                let _ = self.guard.abort_active_cycle(cycle, BUDGET_FAULT);
+            }
+            self.guard.revoke_permit();
+            return Err(MasterCycleError::InvalidRelease {
+                release_ns,
+                observed_ns,
+                deadline_ns: deadline,
+            });
+        }
         let generation = self.next_generation;
         // Cyclic generations span all 16 bits, including zero. The next
         // receive must use precisely the generation armed by this TX.
-        self.next_generation = generation.wrapping_add(1);
+        let next_generation = generation.wrapping_add(1);
 
         let report = {
             let mut services =
@@ -813,6 +832,8 @@ impl<
                 )
                 .map_err(MasterCycleError::Service)?
         };
+
+        self.next_generation = next_generation;
 
         // Return borrowed mailbox transport once reconfigure reaches a terminal state.
         if let Some(station) = self.reconfigure_borrowed_station
