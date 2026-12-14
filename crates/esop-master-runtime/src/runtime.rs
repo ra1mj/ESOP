@@ -5,7 +5,8 @@
 use crate::startup::{MasterDomainStorage, MasterReady};
 use crate::{
     DC_IMAGE_LEN, DEFAULT_EMERGENCY_EVENTS, DEFAULT_RECOVERY_EVENTS,
-    DEFAULT_REGISTER_DATAGRAM_INDEX, build_cyclic_dc, configure_dc_window, select_control_pool,
+    DEFAULT_REGISTER_DATAGRAM_INDEX, DriveIdentityCheck, DriveIdentityError,
+    DriveIdentityStartError, build_cyclic_dc, configure_dc_window, select_control_pool,
 };
 use esop_ethercat_core::wire::MAX_ETHERNET_FRAME_LEN;
 use esop_ethercat_core::{
@@ -477,6 +478,7 @@ impl<
             emergencies_consumed: 0,
             emergency_overflows: 0,
             sdo_occupied: 0,
+            identity_check: None,
             shutdown_deadline_ns: None,
             next_generation: 1,
             next_service_generation: 500,
@@ -542,6 +544,7 @@ pub struct MasterRuntime<
     emergencies_consumed: u64,
     emergency_overflows: u64,
     sdo_occupied: usize,
+    identity_check: Option<DriveIdentityCheck<SLAVES>>,
     shutdown_deadline_ns: Option<u64>,
     next_generation: u16,
     next_service_generation: u16,
@@ -771,7 +774,7 @@ impl<
         now_ns: u64,
         mut inputs: CycleInputs<AXES>,
     ) -> Result<MasterCycleOutcome<P::Error, DOMAINS>, MasterCycleError<P::Error, DOMAINS>> {
-        if self.shutdown_deadline_ns.is_some() {
+        if self.shutdown_deadline_ns.is_some() || self.identity_check.is_some() {
             inputs.command_current = false;
             inputs.targets = [None; AXES];
         }
@@ -797,6 +800,10 @@ impl<
         // Cyclic generations span all 16 bits, including zero. The next
         // receive must use precisely the generation armed by this TX.
         let next_generation = generation.wrapping_add(1);
+
+        if self.shutdown_deadline_ns.is_none() && self.checking_identity() {
+            self.submit_identity_field(observed_ns);
+        }
 
         let report = {
             let mut services =
@@ -834,6 +841,9 @@ impl<
         };
 
         self.next_generation = next_generation;
+        if self.checking_identity() {
+            self.poll_identity_field(port.now_ns(), report.received().report.wkc_mismatches);
+        }
 
         // Return borrowed mailbox transport once reconfigure reaches a terminal state.
         if let Some(station) = self.reconfigure_borrowed_station
@@ -1037,7 +1047,7 @@ impl<
         permit: MotionPermit,
         now_ns: u64,
     ) -> Result<LifecycleAction, LifecycleError> {
-        if self.shutdown_deadline_ns.is_some() {
+        if self.shutdown_deadline_ns.is_some() || self.identity_check.is_some() {
             return Err(LifecycleError::InvalidState);
         }
         self.guard
@@ -1104,6 +1114,107 @@ impl<
     }
 
     // --- Bounded SDO APIs ---
+
+    /// Opt into a diagnostic-only run. The timeout applies to each single
+    /// 0x1018 upload. Motion permits stay disabled for the rest of this
+    /// binding, including after a successful comparison. No requests are
+    /// submitted until the next regular cycle.
+    pub fn start_drive_identity_check(
+        &mut self,
+        timeout_ns: u64,
+    ) -> Result<(), DriveIdentityStartError> {
+        if self.identity_check.is_some() {
+            return Err(DriveIdentityStartError::AlreadyStarted);
+        }
+        if self.shutdown_deadline_ns.is_some()
+            || self.guard.permit().is_some()
+            || !matches!(
+                self.guard.state(),
+                LifecycleState::Ready | LifecycleState::Qualifying
+            )
+            || self.startup.phase() != StartupPhase::Ready
+            || self.reconfigure_borrowed_station.is_some()
+            || self.state_request.active_handle().is_some()
+        {
+            return Err(DriveIdentityStartError::InvalidState);
+        }
+        self.identity_check = Some(DriveIdentityCheck::new(
+            &self.product.slaves,
+            self.startup.records(),
+            timeout_ns,
+        )?);
+        Ok(())
+    }
+
+    pub const fn drive_identity_check(&self) -> Option<&DriveIdentityCheck<SLAVES>> {
+        self.identity_check.as_ref()
+    }
+
+    fn checking_identity(&self) -> bool {
+        self.identity_check
+            .as_ref()
+            .is_some_and(|check| !check.is_complete())
+    }
+
+    fn submit_identity_field(&mut self, now_ns: u64) {
+        let Some(upload) = self
+            .identity_check
+            .as_mut()
+            .and_then(|check| check.next(now_ns))
+        else {
+            return;
+        };
+        let result = self.submit_sdo_upload(
+            upload.position,
+            0x1018,
+            upload.subindex,
+            SdoAccess::Single,
+            now_ns,
+            upload.deadline_ns,
+        );
+        if let Some(check) = &mut self.identity_check {
+            check.submitted(upload, result);
+        }
+    }
+
+    fn poll_identity_field(&mut self, now_ns: u64, wkc_mismatches: usize) {
+        let Some(pending) = self
+            .identity_check
+            .as_mut()
+            .and_then(|check| check.poll(now_ns, wkc_mismatches))
+        else {
+            return;
+        };
+        let result = match self.sdo_status(pending.handle) {
+            Err(error) => Err(DriveIdentityError::from(error)),
+            Ok(status)
+                if status.station_address != pending.station_address
+                    || status.deadline_ns != pending.deadline_ns =>
+            {
+                Err(DriveIdentityError::Request(SdoRequestError::InvalidHandle))
+            }
+            Ok(status)
+                if matches!(
+                    status.phase,
+                    SdoRequestPhase::Queued | SdoRequestPhase::Active
+                ) =>
+            {
+                return;
+            }
+            Ok(_) => {
+                let result = self
+                    .sdo_result(pending.handle)
+                    .map_err(DriveIdentityError::from)
+                    .and_then(crate::identity::decode_upload);
+                self.release_sdo(pending.handle)
+                    .map_err(DriveIdentityError::Release)
+                    .and(result)
+            }
+        };
+        if let Some(check) = &mut self.identity_check {
+            check.finish_field(result);
+        }
+    }
 
     pub fn submit_sdo_upload(
         &mut self,
@@ -1194,6 +1305,9 @@ impl<
         now_ns: u64,
         deadline_ns: u64,
     ) -> Result<StateRequestHandle, StateRequestError> {
+        if self.checking_identity() {
+            return Err(StateRequestError::Busy);
+        }
         let generation = self.alloc_service_generation();
         self.startup.start_state_request(
             &mut self.state_request,
@@ -1210,6 +1324,9 @@ impl<
         now_ns: u64,
         deadline_ns: u64,
     ) -> Result<RescanHandle, RescanError> {
+        if self.checking_identity() {
+            return Err(RescanError::Busy);
+        }
         let generation = self.alloc_service_generation();
         self.startup.start_rescan(generation, now_ns, deadline_ns)
     }
@@ -1221,7 +1338,8 @@ impl<
         deadline_ns: u64,
         application_time_ns: u64,
     ) -> Result<ReconfigureSlaveHandle, MasterReconfigureError> {
-        if self.reconfigure_borrowed_station.is_some()
+        if self.checking_identity()
+            || self.reconfigure_borrowed_station.is_some()
             || !matches!(
                 self.reconfigure.phase(),
                 ReconfigureSlavePhase::Idle

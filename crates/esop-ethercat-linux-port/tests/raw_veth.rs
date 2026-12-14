@@ -256,19 +256,20 @@ fn linux_veth_mixed_vendor_failover_and_inhibited_op() {
             MasterRuntimeConfig::standard(),
         )
         .unwrap();
-    let ids = [0, 1, 2].map(|pos| {
-        runtime
-            .submit_sdo_upload(
-                pos,
-                0x1018,
-                1,
-                SdoAccess::Single,
-                origin,
-                origin + 200 * period,
-            )
-            .unwrap()
-    });
-    for _ in 0..128 {
+    // The IO client retains its own handle while the runtime diagnoses
+    // two drives through the same mailbox scheduler.
+    let io_id = runtime
+        .submit_sdo_upload(
+            2,
+            0x1018,
+            1,
+            SdoAccess::Single,
+            origin,
+            origin + 200 * period,
+        )
+        .unwrap();
+    runtime.start_drive_identity_check(500_000_000).unwrap();
+    for _ in 0..200 {
         port.advance(period).unwrap();
         let now = port.now_ns();
         let cycle = runtime
@@ -291,13 +292,19 @@ fn linux_veth_mixed_vendor_failover_and_inhibited_op() {
             .iter()
             .all(|q| q.valid && q.complete)
     );
-    for (handle, slave) in ids.into_iter().zip(product.slaves) {
-        assert_eq!(
-            runtime.sdo_result(handle).unwrap(),
-            slave.identity.vendor_id.to_le_bytes()
-        );
-        runtime.release_sdo(handle).unwrap();
+    let check = runtime.drive_identity_check().unwrap();
+    assert!(check.passed(), "{check:?}");
+    assert_eq!(check.rows().len(), 2);
+    for row in check.rows() {
+        assert_eq!(row.sii, product.slaves[usize::from(row.position)].identity);
+        assert_eq!(row.coe[0], Some(row.sii.vendor_id));
     }
+    assert_eq!(
+        runtime.sdo_result(io_id).unwrap(),
+        product.slaves[2].identity.vendor_id.to_le_bytes()
+    );
+    runtime.release_sdo(io_id).unwrap();
+    assert_eq!(runtime.snapshot().sdo_outstanding, 0);
     runtime
         .begin_shutdown(port.now_ns(), port.now_ns() + period * 20)
         .unwrap();
@@ -319,7 +326,7 @@ fn linux_veth_mixed_vendor_failover_and_inhibited_op() {
     );
     assert_eq!(port.packets[1], count);
     println!(
-        "AF_PACKET primary/backup requests {:?}, {} short replies, 128 inhibited cycles",
+        "AF_PACKET primary/backup requests {:?}, {} short replies, 200 inhibited cycles, 8 drive identity fields and one IO vendor ID",
         port.packets, port.short_rx
     );
 }

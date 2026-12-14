@@ -50,7 +50,7 @@ busybox mount -t devtmpfs devtmpfs /dev
 busybox uname -a
 busybox cat /sys/kernel/realtime
 esop-master --backend sim --product mixed-vendor --paced --inhibit-motion \
-    --cycles 1000 --rt-cpu 0 --rt-priority 10 --dc-window-ns 1000 --output-dir /out
+    --check-drive-identity --cycles 1000 --rt-cpu 0 --rt-priority 10 --dc-window-ns 1000 --output-dir /out
 echo ESOP_REPORT_BEGIN
 busybox cat /out/diagnostics.json
 echo
@@ -74,6 +74,10 @@ if not (policy["preempt_rt"] and policy["paced"] and policy["timing_clock"] == "
         and policy["verified_policy"] == {"cpu": 0, "fifo_priority": 10}
         and summary["executed_cycles"] == report["cyclic"]["cycles"] == 1000
         and summary["motion_inhibited"] and summary["active_cycles"] == 0
+        and report["drive_identity"]["complete"] and report["drive_identity"]["passed"]
+        and len(report["drive_identity"]["drives"]) == 2
+        and all(row["passed"] and row["sii"] == row["coe"] and len(row["coe"]) == 4
+                for row in report["drive_identity"]["drives"])
         and summary["shutdown_settled"] and summary["post_activation_zero_allocations"]
         and report["hardware_qualified"] is False and report["cycle_error"] is None
         and report["host_or_virtual_latency"]["execution"]["samples"] == 1000

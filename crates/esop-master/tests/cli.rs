@@ -552,3 +552,101 @@ fn paced_supervisor_admits_csp_command_then_stops_on_expiry() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn drive_identity_scan_is_inhibited_and_bound_to_its_replay() {
+    let dir = temp_dir("drive-id");
+    let common = [
+        "--product",
+        "mixed-vendor",
+        "--inhibit-motion",
+        "--cycles",
+        "300",
+    ];
+    let run = Command::new(bin())
+        .args(common)
+        .args(["--check-drive-identity", "--output-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let summary = read_json(dir.join("summary.json"));
+    assert_eq!(summary["active_cycles"], 0);
+    assert_eq!(summary["post_activation_zero_allocations"], true);
+    let report = read_json(dir.join("diagnostics.json"));
+    let check = &report["drive_identity"];
+    assert_eq!(check["complete"], true);
+    assert_eq!(check["passed"], true);
+    assert_eq!(check["drives"].as_array().unwrap().len(), 2);
+    for (i, vendor) in [0xe500u32, 0x5a17e500].into_iter().enumerate() {
+        let row = &check["drives"][i];
+        assert_eq!(row["sii"], serde_json::json!([vendor, 0x4020u32, 1, i + 1]));
+        assert_eq!(row["coe"], row["sii"]);
+        assert_eq!(row["wkc_mismatches"], 0);
+        assert_eq!(row["passed"], true);
+    }
+    for enabled in [true, false] {
+        let mut command = Command::new(bin());
+        command
+            .args(common)
+            .args(["--backend", "replay", "--pcap"])
+            .arg(dir.join("trace.pcap"))
+            .arg("--sidecar")
+            .arg(dir.join("trace.json"))
+            .arg("--output-dir")
+            .arg(dir.join("replay"));
+        if enabled {
+            command.arg("--check-drive-identity");
+        }
+        let replay = command.output().unwrap();
+        if enabled {
+            assert!(
+                replay.status.success(),
+                "{}",
+                String::from_utf8_lossy(&replay.stderr)
+            );
+            assert_eq!(
+                &read_json(dir.join("replay/diagnostics.json"))["drive_identity"],
+                check
+            );
+        } else {
+            assert_eq!(replay.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&replay.stderr).contains("Binding"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn drive_scan_rejects_motion_or_incomplete_evidence() {
+    let dir = temp_dir("drive-id-rejected");
+    let invalid = Command::new(bin())
+        .args(["--check-drive-identity", "--output-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(!dir.join("diagnostics.json").exists());
+    let partial = Command::new(bin())
+        .args([
+            "--check-drive-identity",
+            "--inhibit-motion",
+            "--cycles",
+            "1",
+            "--output-dir",
+        ])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(partial.status.code(), Some(1));
+    assert!(!dir.join("summary.json").exists());
+    let report = read_json(dir.join("diagnostics.json"));
+    assert_eq!(report["drive_identity"]["complete"], false);
+    assert_eq!(report["drive_identity"]["passed"], false);
+    assert!(report["cycle_error"].as_str().unwrap().contains("0x1018"));
+    fs::remove_dir_all(dir).unwrap();
+}

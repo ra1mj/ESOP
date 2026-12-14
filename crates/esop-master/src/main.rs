@@ -90,6 +90,7 @@ const USAGE: &str = "Usage: esop-master [OPTIONS]
   --continuous                           Run continuously until SIGINT/SIGTERM (or --max-cycles)
   --max-cycles N                         Optional safety bound for --continuous runs
   --inhibit-motion                       Keep motion unpermitted (raw is always inhibited)
+  --check-drive-identity                 Read CoE 0x1018 and compare with SII (inhibited finite runs only)
   --shutdown-timeout-ms MS               Verified-stop shutdown timeout in ms (default: 50)
   --dc-window-ns N                       Require BRD 0x092c within 1..=2147483647 ns
   --sim-wkc-fault-at N                   Zero first process WKC sent in cycle N (finite sim)
@@ -132,6 +133,7 @@ struct CliArgs {
     rt: Option<realtime::Settings>,
     run_length: RunLength,
     inhibit_motion: bool,
+    check_drive_identity: bool,
     shutdown_timeout_ms: u64,
     dc_window_ns: Option<u32>,
     sim_wkc_fault_at: Option<u64>,
@@ -166,6 +168,7 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
     let mut cycles_arg: Option<String> = None;
     let mut max_cycles = None;
     let mut inhibit_motion = false;
+    let mut check_drive_identity = false;
     let mut shutdown_timeout_ms = 50u64;
     let mut dc_window_ns = None;
     let mut sim_wkc_fault_at = None;
@@ -183,6 +186,7 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
             "--help" | "-h" => return Ok(ParseOutcome::Help),
             "--continuous" => continuous = true,
             "--inhibit-motion" => inhibit_motion = true,
+            "--check-drive-identity" => check_drive_identity = true,
             "--product" => {
                 let v = iter.next().ok_or("missing value for --product")?;
                 product = match v.as_str() {
@@ -326,6 +330,14 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
         }
     };
 
+    if check_drive_identity
+        && (!inhibit_motion || output_dir.is_none() || !matches!(run_length, RunLength::Finite(_)))
+    {
+        return Err(
+            "--check-drive-identity requires --inhibit-motion, finite cycles and --output-dir"
+                .into(),
+        );
+    }
     if product == ProductChoice::MixedVendor && backend == BackendChoice::Raw {
         return Err("mixed-vendor is a synthetic simulation fixture".into());
     }
@@ -453,6 +465,7 @@ fn parse_args<I: Iterator<Item = String>>(mut iter: I) -> Result<ParseOutcome, S
         rt,
         run_length,
         inhibit_motion,
+        check_drive_identity,
         shutdown_timeout_ms,
         dc_window_ns,
         sim_wkc_fault_at,
@@ -700,10 +713,13 @@ fn open_port<const SLAVES: usize, const DOMAINS: usize, const AXES: usize>(
     });
     // Retain v1 binding for default captures. The window changes wire traffic
     // and its threshold changes lifecycle decisions even on identical bytes.
-    let scenario = match cli.dc_window_ns {
+    let mut scenario = match cli.dc_window_ns {
         Some(ns) => format!("esop-master:dc-window-ns={ns}"),
         None => "esop-master".into(),
     };
+    if cli.check_drive_identity {
+        scenario.push_str(":identity-1018");
+    }
     let binding = CaptureBinding::new(
         hex(&product.metadata.config_sha256),
         scenario,
@@ -922,6 +938,11 @@ fn run_product<
     let mut shutdown_cycles = 0u64;
 
     let cyclic = (|| -> Result<(), String> {
+        if cli.check_drive_identity {
+            runtime
+                .start_drive_identity_check(500_000_000)
+                .map_err(|e| format!("drive identity check unavailable: {e:?}"))?;
+        }
         loop {
             if STOP_REQUESTED.load(Ordering::Relaxed) {
                 break;
@@ -1117,6 +1138,18 @@ fn run_product<
         (Err(error), _) | (_, Err(error)) => Err(error),
     };
 
+    let result = result.and_then(|()| {
+        if cli.check_drive_identity
+            && !runtime
+                .drive_identity_check()
+                .is_some_and(|check| check.passed())
+        {
+            return Err(
+                "CoE 0x1018 identity check incomplete or failed; see diagnostics.json".into(),
+            );
+        }
+        Ok(())
+    });
     if let Some(dir) = &cli.output_dir {
         let mut report = diagnostics.export(
             &runtime,
@@ -1261,15 +1294,42 @@ fn main() {
         ParseOutcome::Run(cli) => cli,
     };
 
-    let result = match cli.product {
+    // The debug compiler materializes several copies of the statically
+    // sized mailbox bank for large products. Reserve the worker's stack
+    // before opening any device. Release and default builds are unchanged.
+    let result = if cfg!(debug_assertions)
+        && esop_ethercat_core::MAX_MAILBOX_BYTES > 128
+        && cli.product == ProductChoice::Bound
+    {
+        std::thread::Builder::new()
+            .name("esop-bound".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || run_selected(&cli))
+            .map_err(|err| format!("create control worker: {err}"))
+            .and_then(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+    } else {
+        run_selected(&cli)
+    };
+    if let Err(err) = result {
+        eprintln!("esop-master: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run_selected(cli: &CliArgs) -> Result<(), String> {
+    match cli.product {
         ProductChoice::SingleAxis => {
-            run_product::<1, 1, 1, 0, 64>(&single_axis_product::PRODUCT_CONFIG, &cli)
+            run_product::<1, 1, 1, 0, 64>(&single_axis_product::PRODUCT_CONFIG, cli)
         }
         ProductChoice::DualAxis => {
-            run_product::<3, 2, 2, 16, 64>(&dual_axis_product::PRODUCT_CONFIG, &cli)
+            run_product::<3, 2, 2, 16, 64>(&dual_axis_product::PRODUCT_CONFIG, cli)
         }
         ProductChoice::MixedVendor => {
-            run_product::<3, 2, 2, 16, 64>(&mixed_vendor_product::PRODUCT_CONFIG, &cli)
+            run_product::<3, 2, 2, 16, 64>(&mixed_vendor_product::PRODUCT_CONFIG, cli)
         }
         ProductChoice::Bound => run_product::<
             _,
@@ -1277,11 +1337,6 @@ fn main() {
             _,
             { bound_product::BOUND_IO_CHANNELS },
             { bound_product::BOUND_EVENT_CAPACITY },
-        >(&bound_product::PRODUCT_CONFIG, &cli),
-    };
-
-    if let Err(err) = result {
-        eprintln!("esop-master: {err}");
-        std::process::exit(1);
+        >(&bound_product::PRODUCT_CONFIG, cli),
     }
 }

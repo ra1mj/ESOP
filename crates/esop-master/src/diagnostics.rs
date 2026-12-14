@@ -370,6 +370,16 @@ impl RunDiagnostics {
                 })
             })
             .collect();
+        let drive_identity = runtime.drive_identity_check().map(|check| {
+            let drives: Vec<_> = check.rows().iter().map(|row| json!({
+                "position": row.position, "station_address": row.station_address,
+                "sii": [row.sii.vendor_id, row.sii.product_code, row.sii.revision, row.sii.serial],
+                "coe": row.coe,
+                "errors": row.errors.iter().map(|e| e.as_ref().map(|error| format!("{error:?}"))).collect::<Vec<_>>(),
+                "wkc_mismatches": row.wkc_mismatches, "passed": row.passed(),
+            })).collect();
+            json!({"complete": check.is_complete(), "passed": check.passed(), "drives": drives})
+        });
         let age_limit = runtime
             .product()
             .metadata
@@ -397,6 +407,8 @@ impl RunDiagnostics {
             "cyclic": self,
             "frmw_application_sha256": dc.is_enabled().then(||crate::hex(&self.frmw_application.clone().finalize())),
             "startup_identity": identity,
+            "drive_identity": drive_identity,
+            "mailbox_limit_bytes": esop_ethercat_core::MAX_MAILBOX_BYTES,
             "host_or_virtual_latency": {
                 "wakeup_lateness": self.wakeup.json(), "completion_from_target": self.completion.json(),
                 "execution": self.execution.json(),

@@ -14,9 +14,13 @@
 //!    frozen schedule, lifecycle guard, production service scheduler, bounded
 //!    SDO/register/recovery controllers, and verified shutdown handling.
 
+mod identity;
 mod runtime;
 mod startup;
 
+pub use identity::{
+    DriveIdentityCheck, DriveIdentityError, DriveIdentityRecord, DriveIdentityStartError,
+};
 pub use runtime::{
     CycleInputs, InvalidShutdownDeadline, MasterCycleError, MasterCycleOutcome, MasterIoError,
     MasterReconfigureError, MasterRuntime, MasterRuntimeConfig, MasterRuntimeError,
