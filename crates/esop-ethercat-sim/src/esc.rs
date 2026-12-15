@@ -1,7 +1,7 @@
 use crate::SimError;
 
 pub const MAX_OBJECT_BYTES: usize = 1024;
-const MAILBOX: usize = 128;
+const MAILBOX: usize = esop_ethercat_core::MAX_MAILBOX_BYTES;
 const SMALL_OBJECTS: usize = 64;
 const RAM_BYTES: usize = 128;
 
@@ -400,10 +400,17 @@ impl Esc {
         u16::from_le_bytes([self.sm[index][2], self.sm[index][3]]) as usize
     }
     fn sm_enabled(&self, index: usize) -> bool {
+        // SM0/1 have dedicated mailbox arrays. A mailbox-free slave uses
+        // these same indices for PDO RAM, which must keep its own bound.
+        let capacity = if index < self.first_pdo_sm() {
+            MAILBOX
+        } else {
+            RAM_BYTES
+        };
         self.sm[index][6] & 1 != 0
             && self.sm[index][7] & 1 == 0
             && self.sm_len(index) > 0
-            && self.sm_len(index) <= RAM_BYTES
+            && self.sm_len(index) <= capacity
     }
 
     pub(crate) fn set_object(&mut self, index: u16, sub: u8, data: &[u8]) -> Result<(), SimError> {
@@ -499,7 +506,11 @@ impl Esc {
                     let port = (a - 0x900) / 4;
                     ((port as u32 * 100) + 50).to_le_bytes()[a % 4]
                 } else if (0x92c..0x930).contains(&a) {
-                    (self.dc_fault as i32).to_le_bytes()[a - 0x92c]
+                    // ESC 0x092c encodes the sign in bit 31. Saturate large
+                    // injected errors so they cannot wrap into a healthy sample.
+                    let magnitude = self.dc_fault.unsigned_abs().min(0x7fff_ffff) as u32;
+                    let sign = u32::from(self.dc_fault < 0) << 31;
+                    (sign | magnitude).to_le_bytes()[a - 0x92c]
                 } else {
                     self.dc[a - 0x900]
                 }
@@ -790,6 +801,12 @@ impl Esc {
             }
         }
         false
+    }
+
+    pub(crate) fn shift_epoch(&mut self, delta: u64) {
+        // The last PDO is never newer than the previous bus clock. Preserve
+        // its exact age, even when it was already close to watchdog expiry.
+        self.last_pdo_ns += delta;
     }
 
     pub(crate) fn tick(&mut self, now: u64, elapsed: u64) {

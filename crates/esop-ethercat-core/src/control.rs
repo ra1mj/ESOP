@@ -1,7 +1,13 @@
 use crate::rx_index::{RxAddressPolicy, RxExpectation, RxIndexError, RxWorkingCounterPolicy};
 use crate::wire::{Command, FrameBuilder, WireError};
 
-pub const MAX_CONTROL_PAYLOAD: usize = 128;
+/// Physical register request ceiling, shared with the mailbox transport.
+/// The optional larger buffer is paid per control slot and per slave.
+pub const MAX_CONTROL_PAYLOAD: usize = if cfg!(feature = "wide-mailbox") {
+    1024
+} else {
+    128
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestHandle(u8);

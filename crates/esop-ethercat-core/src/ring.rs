@@ -1,13 +1,13 @@
 //! Allocation-free single-producer/single-consumer ring.
 //!
-//! Ownership is split into one producer and one consumer handle. The producer
-//! owns the head cursor and the consumer owns the tail cursor; only the peer
-//! cursor is read atomically. This keeps the hot path to bounded indexing and
-//! acquire/release operations without a mutex or heap allocation.
+//! The intended topology is one producer and one consumer. Since safe callers
+//! can split the ring repeatedly or share handles, each side claims its cursor
+//! for one operation. A competing caller on the same side fails immediately.
+//! Producer and consumer never wait for one another.
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RingError {
@@ -15,13 +15,16 @@ pub enum RingError {
 }
 
 pub struct SpscRing<T, const N: usize> {
-    slots: UnsafeCell<[MaybeUninit<T>; N]>,
+    slots: [UnsafeCell<MaybeUninit<T>>; N],
+    producing: AtomicBool,
+    consuming: AtomicBool,
     head: AtomicUsize,
     tail: AtomicUsize,
 }
 
-// Safety: the producer and consumer handles enforce the SPSC access pattern;
-// T only crosses the thread boundary when it is Send.
+// SAFETY: cursor claims exclude simultaneous users of the same side, even
+// across independent split() calls. Release/acquire publication of head and
+// tail transfers ownership of each slot. Only Send values cross threads.
 unsafe impl<T: Send, const N: usize> Sync for SpscRing<T, N> {}
 unsafe impl<T: Send, const N: usize> Send for SpscRing<T, N> {}
 
@@ -30,23 +33,18 @@ impl<T, const N: usize> SpscRing<T, N> {
         if N == 0 || !N.is_power_of_two() {
             return Err(RingError::CapacityMustBePowerOfTwo);
         }
-        Ok(Self {
-            slots: UnsafeCell::new(unsafe {
-                MaybeUninit::<[MaybeUninit<T>; N]>::uninit().assume_init()
-            }),
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-        })
+        Ok(Self::new())
     }
 
     pub const fn new() -> Self {
-        if N == 0 || !N.is_power_of_two() {
-            panic!("SpscRing capacity must be a non-zero power of two");
-        }
+        assert!(
+            N.is_power_of_two(),
+            "SpscRing capacity must be a non-zero power of two"
+        );
         Self {
-            slots: UnsafeCell::new(unsafe {
-                MaybeUninit::<[MaybeUninit<T>; N]>::uninit().assume_init()
-            }),
+            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
+            producing: AtomicBool::new(false),
+            consuming: AtomicBool::new(false),
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
         }
@@ -77,13 +75,13 @@ impl<T, const N: usize> SpscRing<T, N> {
     unsafe fn write_slot(&self, index: usize, value: T) {
         // SAFETY: only the producer writes a slot after observing capacity;
         // the consumer cannot read it until the release head store.
-        unsafe { (*self.slots.get())[index].write(value) };
+        unsafe { (*self.slots[index].get()).write(value) };
     }
 
     unsafe fn read_slot(&self, index: usize) -> T {
         // SAFETY: only the consumer reads a slot after observing a published
         // head value; each slot is read exactly once before reuse.
-        unsafe { (*self.slots.get())[index].assume_init_read() }
+        unsafe { (*self.slots[index].get()).assume_init_read() }
     }
 }
 
@@ -102,9 +100,25 @@ impl<T, const N: usize> Drop for SpscRing<T, N> {
         while cursor != head {
             // SAFETY: entries between tail and head are initialized and are
             // not concurrently accessed while the ring is being dropped.
-            unsafe { (*self.slots.get())[cursor & mask].assume_init_drop() };
+            unsafe { self.slots[cursor & mask].get_mut().assume_init_drop() };
             cursor = cursor.wrapping_add(1);
         }
+    }
+}
+
+struct CursorClaim<'a>(&'a AtomicBool);
+
+impl<'a> CursorClaim<'a> {
+    fn try_acquire(busy: &'a AtomicBool) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(busy))
+    }
+}
+
+impl Drop for CursorClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -113,7 +127,11 @@ pub struct SpscProducer<'a, T, const N: usize> {
 }
 
 impl<T, const N: usize> SpscProducer<'_, T, N> {
+    /// Returns the value unchanged when full or another producer is active.
     pub fn push(&self, value: T) -> Result<(), T> {
+        let Some(_claim) = CursorClaim::try_acquire(&self.ring.producing) else {
+            return Err(value);
+        };
         let head = self.ring.head.load(Ordering::Relaxed);
         let tail = self.ring.tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= N {
@@ -135,7 +153,9 @@ pub struct SpscConsumer<'a, T, const N: usize> {
 }
 
 impl<T, const N: usize> SpscConsumer<'_, T, N> {
+    /// Returns None when empty or another consumer is active.
     pub fn pop(&self) -> Option<T> {
+        let _claim = CursorClaim::try_acquire(&self.ring.consuming)?;
         let tail = self.ring.tail.load(Ordering::Relaxed);
         let head = self.ring.head.load(Ordering::Acquire);
         if tail == head {
@@ -196,6 +216,24 @@ mod tests {
             SpscRing::<u8, 3>::try_new(),
             Err(RingError::CapacityMustBePowerOfTwo)
         ));
+    }
+
+    #[test]
+    fn repeated_splits_cannot_overlap_same_side_access() {
+        let ring = SpscRing::<u32, 2>::new();
+        let (first, _) = ring.split();
+        let (other, consumer) = ring.split();
+        first.push(1).unwrap();
+        let writer = CursorClaim::try_acquire(&ring.producing).unwrap();
+        assert_eq!(other.push(2), Err(2));
+        assert_eq!(consumer.pop(), Some(1));
+        drop(writer);
+        let reader = CursorClaim::try_acquire(&ring.consuming).unwrap();
+        assert_eq!(other.push(2), Ok(()));
+        assert_eq!(ring.split().1.pop(), None);
+        drop(reader);
+        assert_eq!(consumer.pop(), Some(2));
+        assert!(ring.is_empty());
     }
 
     #[test]

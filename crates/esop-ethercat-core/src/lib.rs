@@ -27,6 +27,7 @@ mod port;
 mod production_service;
 mod reconfigure;
 mod recovery;
+mod redundancy;
 mod register_request;
 mod registers;
 mod rescan;
@@ -153,6 +154,10 @@ pub use recovery::{
     ExplicitRecoveryDiagnosticCode, ExplicitRecoveryDiagnosticEvent, ExplicitRecoveryDiagnostics,
     ExplicitRecoveryFault, ExplicitRecoveryKind, ExplicitRecoveryPhase, ExplicitRecoveryResult,
     ExplicitRecoveryStatus,
+};
+pub use redundancy::{
+    LinkFaultLocation, RedundancyConfigError, RedundancyError, RedundancyEvent,
+    RedundancyEventKind, RedundancySnapshot, RedundantPath, RedundantPort, locate_link_fault,
 };
 pub use register_request::{
     EscRegisterAction, EscRegisterRequestController, EscRegisterRequestError,

@@ -1,0 +1,52 @@
+name: ROS 2 Jazzy
+
+on:
+  push:
+    paths:
+      - "integrations/ros2/**"
+      - "crates/**"
+      - "config/examples/**"
+      - "proto/**"
+      - "Cargo.*"
+      - ".github/workflows/ros2.yml"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulated-joint-control:
+    runs-on: ubuntu-24.04
+    container: ros:jazzy-ros-base-noble
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      ROS_DOMAIN_ID: "93"
+      RMW_IMPLEMENTATION: rmw_cyclonedds_cpp
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Jazzy and Protobuf build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates protobuf-compiler \
+            python3-protobuf python3-pytest ros-jazzy-ament-cmake-python \
+            ros-jazzy-ament-cmake-pytest ros-jazzy-sensor-msgs ros-jazzy-trajectory-msgs \
+            ros-jazzy-rmw-cyclonedds-cpp ros-jazzy-ros2launch
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the hosted ingress and build the simulator
+        run: |
+          cargo test --locked -p esop-ros2-supervisor
+          cargo build --locked --release -p esop-master
+      - name: Build the ROS package and run its DDS tests
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          colcon build --base-paths integrations/ros2/esop_ros2_bridge
+          source install/setup.bash
+          colcon test --base-paths integrations/ros2/esop_ros2_bridge --return-code-on-test-failure
+          colcon test-result --verbose
+          ros2 launch esop_ros2_bridge bridge.launch.py --show-args
+          python3 integrations/ros2/esop_ros2_bridge/test/check_paced_master.py target/release/esop-master

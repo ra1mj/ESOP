@@ -315,6 +315,12 @@ impl RxIndexTable {
         })
     }
 
+    pub(crate) fn awaiting_generation(&self, generation: u16) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.state == RxSlotState::Armed && entry.generation == generation)
+    }
+
     pub fn entry(&self, index: u8) -> RxIndexEntry {
         self.entries[index as usize]
     }

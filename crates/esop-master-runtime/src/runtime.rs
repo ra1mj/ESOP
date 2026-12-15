@@ -4,17 +4,18 @@
 
 use crate::startup::{MasterDomainStorage, MasterReady};
 use crate::{
-    DEFAULT_EMERGENCY_EVENTS, DEFAULT_RECOVERY_EVENTS, DEFAULT_REGISTER_DATAGRAM_INDEX,
-    build_cyclic_dc, select_control_pool,
+    DC_IMAGE_LEN, DEFAULT_EMERGENCY_EVENTS, DEFAULT_RECOVERY_EVENTS,
+    DEFAULT_REGISTER_DATAGRAM_INDEX, DriveIdentityCheck, DriveIdentityError,
+    DriveIdentityStartError, build_cyclic_dc, configure_dc_window, select_control_pool,
 };
 use esop_ethercat_core::wire::MAX_ETHERNET_FRAME_LEN;
 use esop_ethercat_core::{
-    CoeEmergencyEvent, ControlError, ControlRequestPool, DcCyclicSync, DomainQuality,
-    EscRegisterRequestController, EscRegisterRequestError, EscRegisterRequestHandle,
+    CoeEmergencyEvent, ControlError, ControlRequestPool, DcCyclicError, DcCyclicSync,
+    DomainQuality, EscRegisterRequestController, EscRegisterRequestError, EscRegisterRequestHandle,
     EscRegisterRequestStatus, EthercatMaster, EthercatPort, EthercatState,
     ExplicitRecoveryDiagnosticEvent, ExplicitRecoveryDiagnostics, ExplicitRecoveryKind,
     ExplicitRecoveryResult, ExplicitRecoveryStatus, FramePlan, MAX_ESC_FMMUS,
-    MAX_ESC_SYNC_MANAGERS, MailboxError, MasterConfig, PdoDirection, PdoEntry, PdoError,
+    MAX_ESC_SYNC_MANAGERS, MailboxError, PdoDirection, PdoEntry, PdoError,
     ReconfigureSlaveController, ReconfigureSlaveError, ReconfigureSlaveHandle,
     ReconfigureSlavePhase, RescanError, RescanHandle, ScheduledDomainBank, ScheduledDomainError,
     ScheduledProcessFrameError, ScheduledProcessImageDomainEntry, ScheduledProcessInputEntry,
@@ -127,6 +128,7 @@ impl<const AXES: usize> CycleInputs<AXES> {
 #[derive(Debug)]
 pub enum MasterRuntimeError<E> {
     ProductStartup(ProductStartupError),
+    DcCyclic(DcCyclicError),
     Control(ControlError),
     ScheduledDomain(ScheduledDomainError),
     ProcessInputPlan(ScheduledProcessInputPlanError),
@@ -140,6 +142,12 @@ pub enum MasterRuntimeError<E> {
 
 #[derive(Debug)]
 pub enum MasterCycleError<E, const DOMAINS: usize = 1> {
+    /// No frame was submitted and the armed generation was not consumed.
+    InvalidRelease {
+        release_ns: u64,
+        observed_ns: u64,
+        deadline_ns: u64,
+    },
     MissingPrimaryDomain,
     Service(ScheduledProductionServiceCycleError<E, DOMAINS>),
     CycleOwner(ScheduledProductionCycleError),
@@ -350,17 +358,15 @@ impl<
         .map_err(MasterRuntimeError::CycleOwner)?;
 
         let mut master = EthercatMaster::<8, MAX_ETHERNET_FRAME_LEN>::new_with_bus_transit_count(
-            MasterConfig::new(startup_config.destination_mac, startup_config.source_mac),
+            startup_config.engine_config(),
             SLAVES as u16,
         );
         let (dc, _) = build_cyclic_dc(product, startup_config.dc_datagram_index)
             .map_err(MasterRuntimeError::ProductStartup)?;
-        let controls = select_control_pool(
-            product,
-            dc_enabled.then_some(startup_config.dc_datagram_index),
-            Some(startup_config.monitor_datagram_index),
-        )
-        .map_err(MasterRuntimeError::Control)?;
+        let dc = configure_dc_window(dc, startup_config.dc_sync_window)
+            .map_err(MasterRuntimeError::DcCyclic)?;
+        let controls = select_control_pool(product, &dc, startup_config.monitor_datagram_index)
+            .map_err(MasterRuntimeError::Control)?;
 
         let mut required_gates = GateId::Domain.bit()
             | GateId::Link.bit()
@@ -447,7 +453,7 @@ impl<
             dc_enabled,
             master,
             dc,
-            dc_image: [0u8; 8],
+            dc_image: [0u8; DC_IMAGE_LEN],
             scratch: [0u8; MAX_ETHERNET_FRAME_LEN],
             controls,
             scheduler: ScheduledProductionServiceScheduler::new(),
@@ -470,7 +476,9 @@ impl<
             register_requests: EscRegisterRequestController::new(DEFAULT_REGISTER_DATAGRAM_INDEX),
             emergencies: SpscRing::new(),
             emergencies_consumed: 0,
+            emergency_overflows: 0,
             sdo_occupied: 0,
+            identity_check: None,
             shutdown_deadline_ns: None,
             next_generation: 1,
             next_service_generation: 500,
@@ -513,7 +521,7 @@ pub struct MasterRuntime<
     dc_enabled: bool,
     master: EthercatMaster<8, MAX_ETHERNET_FRAME_LEN>,
     dc: DcCyclicSync,
-    dc_image: [u8; 8],
+    dc_image: [u8; DC_IMAGE_LEN],
     scratch: [u8; MAX_ETHERNET_FRAME_LEN],
     controls: ControlRequestPool<8>,
     scheduler: ScheduledProductionServiceScheduler,
@@ -534,7 +542,9 @@ pub struct MasterRuntime<
     register_requests: EscRegisterRequestController<8>,
     emergencies: SpscRing<CoeEmergencyEvent, DEFAULT_EMERGENCY_EVENTS>,
     emergencies_consumed: u64,
+    emergency_overflows: u64,
     sdo_occupied: usize,
+    identity_check: Option<DriveIdentityCheck<SLAVES>>,
     shutdown_deadline_ns: Option<u64>,
     next_generation: u16,
     next_service_generation: u16,
@@ -750,18 +760,49 @@ impl<
         &mut self,
         port: &mut P,
         now_ns: u64,
+        inputs: CycleInputs<AXES>,
+    ) -> Result<MasterCycleOutcome<P::Error, DOMAINS>, MasterCycleError<P::Error, DOMAINS>> {
+        self.run_cycle_at(port, now_ns, now_ns, inputs)
+    }
+
+    /// Anchor phase deadlines to the scheduled release. A late wakeup must
+    /// not move the deadline forward. DC samples still use actual port time.
+    pub fn run_cycle_at<P: EthercatPort>(
+        &mut self,
+        port: &mut P,
+        release_ns: u64,
+        now_ns: u64,
         mut inputs: CycleInputs<AXES>,
     ) -> Result<MasterCycleOutcome<P::Error, DOMAINS>, MasterCycleError<P::Error, DOMAINS>> {
-        if self.shutdown_deadline_ns.is_some() {
+        if self.shutdown_deadline_ns.is_some() || self.identity_check.is_some() {
             inputs.command_current = false;
             inputs.targets = [None; AXES];
         }
         let period = self.product.metadata.base_period_ns;
-        let budget = self.product.metadata.deadline_ns;
+        let deadline = release_ns.saturating_add(self.product.metadata.deadline_ns);
+        let observed_ns = now_ns.max(port.now_ns());
+        if now_ns < release_ns || observed_ns >= deadline {
+            const BUDGET_FAULT: u32 = 0x4255_0001;
+            let cycle = self.master.cycle_number();
+            self.guard
+                .update_gate(GateId::Budget, false, cycle, BUDGET_FAULT);
+            if self.guard.state() == LifecycleState::Active {
+                let _ = self.guard.abort_active_cycle(cycle, BUDGET_FAULT);
+            }
+            self.guard.revoke_permit();
+            return Err(MasterCycleError::InvalidRelease {
+                release_ns,
+                observed_ns,
+                deadline_ns: deadline,
+            });
+        }
         let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
-        if self.next_generation == 0 {
-            self.next_generation = 1;
+        // Cyclic generations span all 16 bits, including zero. The next
+        // receive must use precisely the generation armed by this TX.
+        let next_generation = generation.wrapping_add(1);
+
+        if self.shutdown_deadline_ns.is_none() && self.checking_identity() {
+            self.submit_identity_field(observed_ns);
         }
 
         let report = {
@@ -793,11 +834,16 @@ impl<
                     &mut self.controls,
                     &mut services,
                     generation,
-                    now_ns + budget,
-                    now_ns + budget,
+                    deadline,
+                    deadline,
                 )
                 .map_err(MasterCycleError::Service)?
         };
+
+        self.next_generation = next_generation;
+        if self.checking_identity() {
+            self.poll_identity_field(port.now_ns(), report.received().report.wkc_mismatches);
+        }
 
         // Return borrowed mailbox transport once reconfigure reaches a terminal state.
         if let Some(station) = self.reconfigure_borrowed_station
@@ -920,7 +966,7 @@ impl<
             safe_process_image: self.copy_image.published(),
             shared_process_image: Some(self.copy_image.published_image()),
             plan: &self.motion_plan,
-            next_generation: generation.wrapping_add(1),
+            next_generation: self.next_generation,
             deadline_ns: now_ns + 2 * period,
             now_ns,
             transition_time_ns: now_ns,
@@ -938,7 +984,7 @@ impl<
                     self.primary_domain_id,
                     &self.outputs,
                     &mut self.fault_reset,
-                    now_ns + budget,
+                    deadline,
                 )
                 .map_err(MasterCycleError::StopCycle)?
         } else if let Some(controlled) = self.controlled_stop.as_mut() {
@@ -952,7 +998,7 @@ impl<
                     &mut self.setpoint_guards,
                     &self.cyclic_limits,
                     controlled,
-                    now_ns + budget,
+                    deadline,
                 )
                 .map_err(MasterCycleError::StopCycle)?
         } else {
@@ -965,7 +1011,7 @@ impl<
                     &inputs.targets,
                     &mut self.setpoint_guards,
                     &self.cyclic_limits,
-                    now_ns + budget,
+                    deadline,
                 )
                 .map_err(MasterCycleError::StopCycle)?
         };
@@ -978,8 +1024,10 @@ impl<
         for slave in self.product.slaves {
             if let Some(mailbox) = self.sdo_bank.mailbox(slave.station_address) {
                 while let Some(event) = mailbox.pop_emergency() {
-                    self.emergencies_consumed += 1;
-                    let _ = emergency_producer.push(event);
+                    self.emergencies_consumed = self.emergencies_consumed.saturating_add(1);
+                    if emergency_producer.push(event).is_err() {
+                        self.emergency_overflows = self.emergency_overflows.saturating_add(1);
+                    }
                 }
             }
         }
@@ -999,7 +1047,7 @@ impl<
         permit: MotionPermit,
         now_ns: u64,
     ) -> Result<LifecycleAction, LifecycleError> {
-        if self.shutdown_deadline_ns.is_some() {
+        if self.shutdown_deadline_ns.is_some() || self.identity_check.is_some() {
             return Err(LifecycleError::InvalidState);
         }
         self.guard
@@ -1066,6 +1114,107 @@ impl<
     }
 
     // --- Bounded SDO APIs ---
+
+    /// Opt into a diagnostic-only run. The timeout applies to each single
+    /// 0x1018 upload. Motion permits stay disabled for the rest of this
+    /// binding, including after a successful comparison. No requests are
+    /// submitted until the next regular cycle.
+    pub fn start_drive_identity_check(
+        &mut self,
+        timeout_ns: u64,
+    ) -> Result<(), DriveIdentityStartError> {
+        if self.identity_check.is_some() {
+            return Err(DriveIdentityStartError::AlreadyStarted);
+        }
+        if self.shutdown_deadline_ns.is_some()
+            || self.guard.permit().is_some()
+            || !matches!(
+                self.guard.state(),
+                LifecycleState::Ready | LifecycleState::Qualifying
+            )
+            || self.startup.phase() != StartupPhase::Ready
+            || self.reconfigure_borrowed_station.is_some()
+            || self.state_request.active_handle().is_some()
+        {
+            return Err(DriveIdentityStartError::InvalidState);
+        }
+        self.identity_check = Some(DriveIdentityCheck::new(
+            &self.product.slaves,
+            self.startup.records(),
+            timeout_ns,
+        )?);
+        Ok(())
+    }
+
+    pub const fn drive_identity_check(&self) -> Option<&DriveIdentityCheck<SLAVES>> {
+        self.identity_check.as_ref()
+    }
+
+    fn checking_identity(&self) -> bool {
+        self.identity_check
+            .as_ref()
+            .is_some_and(|check| !check.is_complete())
+    }
+
+    fn submit_identity_field(&mut self, now_ns: u64) {
+        let Some(upload) = self
+            .identity_check
+            .as_mut()
+            .and_then(|check| check.next(now_ns))
+        else {
+            return;
+        };
+        let result = self.submit_sdo_upload(
+            upload.position,
+            0x1018,
+            upload.subindex,
+            SdoAccess::Single,
+            now_ns,
+            upload.deadline_ns,
+        );
+        if let Some(check) = &mut self.identity_check {
+            check.submitted(upload, result);
+        }
+    }
+
+    fn poll_identity_field(&mut self, now_ns: u64, wkc_mismatches: usize) {
+        let Some(pending) = self
+            .identity_check
+            .as_mut()
+            .and_then(|check| check.poll(now_ns, wkc_mismatches))
+        else {
+            return;
+        };
+        let result = match self.sdo_status(pending.handle) {
+            Err(error) => Err(DriveIdentityError::from(error)),
+            Ok(status)
+                if status.station_address != pending.station_address
+                    || status.deadline_ns != pending.deadline_ns =>
+            {
+                Err(DriveIdentityError::Request(SdoRequestError::InvalidHandle))
+            }
+            Ok(status)
+                if matches!(
+                    status.phase,
+                    SdoRequestPhase::Queued | SdoRequestPhase::Active
+                ) =>
+            {
+                return;
+            }
+            Ok(_) => {
+                let result = self
+                    .sdo_result(pending.handle)
+                    .map_err(DriveIdentityError::from)
+                    .and_then(crate::identity::decode_upload);
+                self.release_sdo(pending.handle)
+                    .map_err(DriveIdentityError::Release)
+                    .and(result)
+            }
+        };
+        if let Some(check) = &mut self.identity_check {
+            check.finish_field(result);
+        }
+    }
 
     pub fn submit_sdo_upload(
         &mut self,
@@ -1156,6 +1305,9 @@ impl<
         now_ns: u64,
         deadline_ns: u64,
     ) -> Result<StateRequestHandle, StateRequestError> {
+        if self.checking_identity() {
+            return Err(StateRequestError::Busy);
+        }
         let generation = self.alloc_service_generation();
         self.startup.start_state_request(
             &mut self.state_request,
@@ -1172,6 +1324,9 @@ impl<
         now_ns: u64,
         deadline_ns: u64,
     ) -> Result<RescanHandle, RescanError> {
+        if self.checking_identity() {
+            return Err(RescanError::Busy);
+        }
         let generation = self.alloc_service_generation();
         self.startup.start_rescan(generation, now_ns, deadline_ns)
     }
@@ -1183,7 +1338,8 @@ impl<
         deadline_ns: u64,
         application_time_ns: u64,
     ) -> Result<ReconfigureSlaveHandle, MasterReconfigureError> {
-        if self.reconfigure_borrowed_station.is_some()
+        if self.checking_identity()
+            || self.reconfigure_borrowed_station.is_some()
             || !matches!(
                 self.reconfigure.phase(),
                 ReconfigureSlavePhase::Idle
@@ -1364,7 +1520,7 @@ impl<
             startup_phase: self.startup.phase(),
             all_slaves_configured,
             dc_enabled: self.dc_enabled,
-            dc_locked: self.dc.is_locked(),
+            dc_locked: self.dc.is_locked_for_cycle(cycle),
             domains,
             sdo_outstanding: self.sdo_occupied,
             emergencies_consumed: self.emergencies_consumed,
@@ -1379,6 +1535,29 @@ impl<
 
     pub fn pop_procbuf_event(&self) -> Option<ProcBufEvent> {
         self.procbuf.pop_event()
+    }
+
+    /// Drain one cyclic RX diagnostic, including the index and WKC evidence.
+    pub fn pop_wire_event(&self) -> Option<esop_ethercat_core::EventRecord> {
+        self.master.diagnostics().pop()
+    }
+
+    pub fn lost_wire_events(&self) -> usize {
+        self.master.diagnostics().lost_events()
+    }
+
+    /// Latest paired AL/DL observations, separate from startup state.
+    pub fn monitor_snapshots(&self) -> &[esop_ethercat_core::SlaveMonitorSnapshot] {
+        self.monitor.snapshots()
+    }
+
+    pub const fn lost_monitor_events(&self) -> u64 {
+        self.monitor.lost_events()
+    }
+
+    /// Overflow at the runtime's shared emergency queue, after mailbox delivery.
+    pub const fn emergency_overflows(&self) -> u64 {
+        self.emergency_overflows
     }
 
     pub fn pop_emergency(&self) -> Option<CoeEmergencyEvent> {

@@ -7,8 +7,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,13 +59,62 @@ def validate_case(directory: Path, expected: dict) -> dict:
     return scenario
 
 
+def verify_generation_wrap(cargo: str, output: Path) -> None:
+    """Cross two 16-bit process generations without allocating a giant trace."""
+    cycles = 2 * (1 << 16) + 8
+    result = subprocess.run([
+        cargo, "run", "--locked", "--release", "--quiet", "-p", "esop-master", "--",
+        "--product", "single-axis", "--backend", "sim", "--cycles", str(cycles),
+        "--capture-limit", "0", "--dc-window-ns", "1000", "--output-dir", str(output),
+    ], cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
+    summary = json.loads(result.stdout)
+    report = read_json(output / "diagnostics.json")
+    cyclic = report["cyclic"]
+    domain = cyclic["domains"][0]
+    if not (summary["executed_cycles"] == cycles == cyclic["cycles"]
+            and summary["active_cycles"] > cycles - 32
+            and summary["shutdown_settled"] and summary["post_activation_zero_allocations"]
+            and summary["capture_records"] == 0 and summary["hardware_qualified"] is False
+            and report["hardware_qualified"] is False and report["cycle_error"] is None
+            and report["first_wire_error"] is None and not any(report["queue_losses"].values())
+            and domain["committed_cycles"] == domain["due_cycles"] == cycles
+            and domain["first_invalid_cycle"] is None
+            and cyclic["dc_receive_errors"] == cyclic["receive"]["wkc_mismatches"] == 0
+            and cyclic["timing"]["deadline_misses"] == 0
+            and not any(cyclic["output"].values())
+            and report["final_state"]["sync_window"]["missing"] == 0):
+        raise ValueError(f"cyclic generation rollover failed: {output}")
+    print(f"cyclic generation rollover passed: {cycles} cycles", flush=True)
+
+
+def verify_soak_export(directory: Path, expected_commit: str, cycles: int) -> None:
+    """Use the real shorter Q4 case for the exporter's positive and negative paths."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "q4"
+        shutil.copytree(directory, copy)
+        command = [sys.executable, str(ROOT / "scripts/report-master-soak.py"),
+                   "--directory", str(copy), "--expected-commit", expected_commit,
+                   "--cycles", str(cycles)]
+        subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        output = copy / "software_master_soak.json"
+        report = read_json(output)
+        if report["virtual_duration_ns"] != cycles * 1_000_000 or report["hardware_qualified"] is not False:
+            raise ValueError("incorrect Q4 software evidence binding")
+        output.unlink()
+        with (copy / "trace.pcap").open("ab") as stream:
+            stream.write(b"changed")
+        rejected = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        if rejected.returncode != 1 or "capture binding" not in rejected.stderr or output.exists():
+            raise ValueError("modified capture did not prevent Q4 evidence export")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "build/r0-r2/qualification")
     parser.add_argument("--cargo", default=os.environ.get("CARGO", "cargo"))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    command = [args.cargo, "run", "--quiet", "-p", "esop-ethercat-linux-port",
+    command = [args.cargo, "run", "--locked", "--quiet", "-p", "esop-ethercat-linux-port",
                "--example", "r0_r2", "--"]
     expected_commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -91,6 +142,7 @@ def main() -> int:
                            "drive_fault", "supervisor_restart")]
     evidence = []
     try:
+        verify_generation_wrap(args.cargo, args.output / "generation-wrap")
         # Reject an unsupported workload before opening a physical port or
         # running a different product under the requested scenario's name.
         invalid_output = args.output / "unsupported-scenario"
@@ -106,6 +158,8 @@ def main() -> int:
                            "--output-dir", str(output)], cwd=ROOT, check=True,
                            stdout=subprocess.PIPE, text=True)
             result = validate_case(output, case)
+            if case["name"] == "Q4":
+                verify_soak_export(output, expected_commit, case["cycles"])
             if read_json(output / "run.json")["binding"]["esop_commit"] != expected_commit:
                 raise ValueError("run does not identify the checked-out commit")
             baseline = (["--baseline", str(args.output / "Q4-baseline/performance.json")]

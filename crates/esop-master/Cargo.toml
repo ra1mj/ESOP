@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+esop-capture = { path = "../esop-capture" }
 esop-ethercat-core = { path = "../esop-ethercat-core" }
 esop-ethercat-linux-port = { path = "../esop-ethercat-linux-port" }
 esop-ethercat-sim = { path = "../esop-ethercat-sim" }
@@ -21,7 +22,15 @@ sha2 = { version = "0.11", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
+esop-ros2-supervisor = { path = "../../integrations/ros2/esop-ros2-supervisor" }
+
+[target.'cfg(unix)'.dev-dependencies]
+esop-ipc = { path = "../esop-ipc", features = ["payloads"] }
+esop-proto = { path = "../esop-proto" }
 
 [[bin]]
 name = "esop-master"
 path = "src/main.rs"
+
+[features]
+wide-mailbox = ["esop-ethercat-core/wide-mailbox"]

@@ -481,7 +481,7 @@ pub struct MailboxAction {
     pub address: u32,
     pub read_len: u16,
     pub write_payload: [u8; MAX_MAILBOX_BYTES],
-    pub write_len: u8,
+    pub write_len: u16,
     pub deadline_ns: u64,
     pub expected_wkc: u16,
     pub working_counter_policy: RxWorkingCounterPolicy,
@@ -1071,7 +1071,7 @@ impl MailboxController {
                 fixed_address(self.station_address, self.config.send_address),
                 self.send_len as u16,
                 self.send_frame,
-                self.send_len as u8,
+                self.send_len as u16,
             ),
             MailboxPhase::CheckingStatus => {
                 if self.status_source == MailboxStatusSource::Mapped {
@@ -1572,7 +1572,7 @@ mod tests {
             Err(MailboxConfigError::CapacityTooSmall(MailboxDirection::Send))
         );
         assert_eq!(
-            MailboxConfig::new(0x1000, 32, 0x1100, 129).validate(),
+            MailboxConfig::new(0x1000, 32, 0x1100, (MAX_MAILBOX_BYTES + 1) as u16).validate(),
             Err(MailboxConfigError::CapacityExceeded(
                 MailboxDirection::Receive
             ))

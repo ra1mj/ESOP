@@ -1170,6 +1170,37 @@ fn dc_policy_defaults_hashes_and_invalid_references_are_strict() {
 }
 
 #[test]
+fn physical_mailbox_layout_respects_the_compiled_transport_limit() {
+    for size in [128, 129, 256, 1024, 1025] {
+        let fixture = Fixture::new();
+        fixture.edit_esi(|xml| {
+            xml.replacen(
+                r##"StartAddress="#x1000" DefaultSize="64""##,
+                &format!(r##"StartAddress="#x1800" DefaultSize="{size}""##),
+                1,
+            )
+            .replacen(
+                r##"StartAddress="#x1100" DefaultSize="64""##,
+                &format!(r##"StartAddress="#x1c00" DefaultSize="{size}""##),
+                1,
+            )
+        });
+        let output = fixture.output("mailbox-width");
+        let result = generate(&fixture.product, &output);
+        if size > esop_ethercat_core::MAX_MAILBOX_BYTES {
+            assert!(result.unwrap_err().to_string().contains("CapacityExceeded"));
+            assert!(!output.exists());
+        } else {
+            result.unwrap();
+            let rust = fs::read_to_string(output.join("esop_product_config.rs")).unwrap();
+            assert!(rust.contains(&format!(
+                "MailboxConfig::new(0x1800, {size}, 0x1c00, {size})"
+            )));
+        }
+    }
+}
+
+#[test]
 fn mailbox_metadata_changes_esi_semantic_and_configuration_hashes() {
     fn hashes(fixture: &Fixture, name: &str) -> (String, String) {
         let output = fixture.output(name);
@@ -1601,4 +1632,229 @@ fn esi_direction_width_duplicate_object_and_numeric_errors_fail_closed() {
             .to_string()
             .contains("invalid Vendor Id")
     );
+}
+
+// Captured using: cargo run -q -p esop-ethercat-linux-port --example probe -- --backend sim
+const SIM_PROBE: &str = include_str!("fixtures/sim-probe.json");
+
+fn run_probe_check(fixture: &Fixture, backend: &str, extra: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_esop-cfggen"))
+        .current_dir(&fixture.root)
+        .args([
+            "check-probe",
+            "--input",
+            "product.json",
+            "--probe",
+            "probe.json",
+            "--backend",
+            backend,
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn probe_check_is_read_only_and_binds_both_inputs() {
+    let fixture = Fixture::new();
+    let probe = fixture.output("probe.json");
+    fs::write(&probe, SIM_PROBE).unwrap();
+    let output = run_probe_check(&fixture, "sim", &[]);
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let golden: Value = serde_json::from_str(include_str!(
+        "../../../config/examples/sim-dual-axis/expected/device_inventory.json"
+    ))
+    .unwrap();
+    assert_eq!(report["schema_version"], "esop.probe-comparison.v1");
+    assert_eq!(report["config_sha256"], golden["config_sha256"]);
+    assert_eq!(
+        report["probe_sha256"],
+        "6ad69bd26b39c11c061df97d63f280fda8081e32c6acef5163b6b15c99fffefc"
+    );
+    assert_eq!(report["matched"], true);
+    assert_eq!(report["hardware_qualified"], false);
+    assert_eq!(report["differences"], serde_json::json!([]));
+    assert_eq!(report["unbound_serial_positions"], serde_json::json!([2]));
+    assert_eq!(fs::read_to_string(&probe).unwrap(), SIM_PROBE);
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 3);
+    for (source, extra) in [
+        ("raw", &[][..]),
+        ("unknown", &[][..]),
+        ("sim", &["--backend", "sim"][..]),
+        ("sim", &["--output", "published"][..]),
+        ("sim", &["--input", "product.json"][..]),
+        ("sim", &["--help"][..]),
+    ] {
+        let failed = run_probe_check(&fixture, source, extra);
+        assert_eq!(failed.status.code(), Some(2));
+        assert!(failed.stdout.is_empty());
+    }
+    assert!(!fixture.output("published").exists());
+
+    // Exercise raw-file parsing without opening an interface.
+    let mut raw: Value = serde_json::from_str(SIM_PROBE).unwrap();
+    raw["backend"] = "linux_raw".into();
+    raw["interface"] = "fixture0".into();
+    raw["slaves"][2]["serial"] = 123.into();
+    raw["slaves"][0]["mailbox_protocols"] = 12.into();
+    raw["slaves"][0]["fmmu_count"] = 3.into();
+    raw["slaves"][0]["sync_manager_count"] = 4.into();
+    fs::write(&probe, raw.to_string()).unwrap();
+    let output = run_probe_check(&fixture, "raw", &[]);
+    assert!(output.status.success(), "{output:?}");
+    let raw_report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(raw_report["interface"], "fixture0");
+    assert_eq!(raw_report["hardware_qualified"], false);
+    assert_ne!(raw_report["probe_sha256"], report["probe_sha256"]);
+    fixture.edit_esi(|text| text.replace("#x00004020", "#x00004021"));
+    let rejected = run_probe_check(&fixture, "raw", &[]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
+}
+
+#[test]
+fn probe_check_reports_all_differences_by_position() {
+    let fixture = Fixture::new();
+    fixture.edit_product(|p| p["slaves"][1]["station_address"] = "0x1234".into());
+    let mut probe: Value = serde_json::from_str(SIM_PROBE).unwrap();
+    let rows = probe["slaves"].as_array_mut().unwrap();
+    rows.pop();
+    rows[0]["vendor_id"] = 0.into();
+    rows[0]["serial"] = 2.into();
+    rows[0]["fmmu_count"] = 2.into();
+    rows[0]["sync_manager_count"] = 17.into();
+    rows[0]["dc_system_time"] = Value::Null;
+    rows[0]["mailbox_protocols"] = 8.into();
+    rows[0]["mailbox_receive_bytes"] = 32.into();
+    rows[1]["product_code"] = 3.into();
+    rows[1]["revision"] = 4.into();
+    rows[1]["serial"] = 1.into();
+    rows[1]["dc_supported"] = false.into();
+    rows[1]["dc_system_time"] = Value::Null;
+    rows[1]["dc_receive_times"] = Value::Null;
+    rows[1]["mailbox_send_address"] = 0x1200.into();
+    fs::write(fixture.output("probe.json"), probe.to_string()).unwrap();
+    let output = run_probe_check(&fixture, "sim", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["matched"], false);
+    assert_eq!(report["hardware_qualified"], false);
+    let differences = report["differences"].as_array().unwrap();
+    let mut fields = differences
+        .iter()
+        .map(|row| (row["position"].as_u64(), row["field"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            (None, "slave_count"),
+            (Some(0), "coe_supported"),
+            (Some(0), "dc_system_time"),
+            (Some(0), "fmmu_count"),
+            (Some(0), "mailbox_receive_bytes"),
+            (Some(0), "serial"),
+            (Some(0), "sync_manager_count"),
+            (Some(0), "vendor_id"),
+            (Some(1), "dc_supported"),
+            (Some(1), "mailbox_send_address"),
+            (Some(1), "product_code"),
+            (Some(1), "revision"),
+            (Some(1), "serial"),
+            (Some(1), "station_address"),
+            (Some(2), "present"),
+        ]
+    );
+    let fmmu = differences
+        .iter()
+        .find(|row| row["field"] == "fmmu_count")
+        .unwrap();
+    assert_eq!(fmmu["rule"], "at_least");
+    assert_eq!(fmmu["name"], "drive_left");
+    assert_eq!(fmmu["expected"], 3);
+    assert_eq!(fmmu["observed"], 2);
+}
+
+#[test]
+fn probe_check_rejects_ambiguous_and_incomplete_inventory() {
+    use esop_cfggen::{ProbeBackend, compare_probe};
+    let fixture = Fixture::new();
+    let probe = fixture.output("probe.json");
+    let reject = |bytes: &str| {
+        fs::write(&probe, bytes).unwrap();
+        assert!(compare_probe(&fixture.product, &probe, ProbeBackend::Sim).is_err());
+    };
+    reject(&SIM_PROBE.replacen('{', r#"{"backend":"sim","#, 1));
+    reject(&SIM_PROBE.replace("\"revision\": 1,", ""));
+    reject(&SIM_PROBE.replace("\"interface\": null,", ""));
+    reject(&SIM_PROBE.replace("\"dc_system_time\": null,", ""));
+    reject(&SIM_PROBE.replace("\"dc_receive_times\": null,", ""));
+    reject(&" ".repeat(256 * 1024 + 1));
+    for (pointer, value) in [
+        ("/schema_version", "esop.adapters.v1".into()),
+        ("/hardware_qualified", true.into()),
+        ("/interface", "enp3s0".into()),
+        ("/backend", serde_json::json!({"sim":null})),
+        ("/station_address_base", 0.into()),
+        ("/slaves/1/position", 0.into()),
+        ("/slaves/1/station_address", 4097.into()),
+        ("/slaves/2/dc_system_time", 32.into()),
+        ("/slaves/1/dc_receive_times", Value::Null),
+        ("/slaves/0/mailbox_receive_address", 65536.into()),
+    ] {
+        let mut input: Value = serde_json::from_str(SIM_PROBE).unwrap();
+        *input.pointer_mut(pointer).unwrap() = value;
+        reject(&input.to_string());
+    }
+}
+
+#[test]
+fn probe_check_distinguishes_no_mailbox_and_mailbox_without_coe() {
+    use esop_cfggen::{ProbeBackend, compare_probe};
+    let fixture = Fixture::new();
+    let probe = fixture.output("probe.json");
+    let check = |value: &Value| {
+        fs::write(&probe, value.to_string()).unwrap();
+        compare_probe(&fixture.product, &probe, ProbeBackend::Sim).unwrap()
+    };
+    fixture.edit_esi(|xml| {
+        xml.replace(
+            "<Mailbox><CoE PdoAssign=\"1\" PdoConfig=\"1\" PdoUpload=\"1\"/></Mailbox>",
+            "",
+        )
+    });
+    let mut report: Value = serde_json::from_str(SIM_PROBE).unwrap();
+    report["slaves"][2]["mailbox_protocols"] = 8.into();
+    assert!(check(&report).matched);
+    fixture.edit_esi(|xml| {
+        let (before, io) = xml.split_once("ESOP simulated digital IO").unwrap();
+        let io = io
+            .lines()
+            .filter(|line| !line.contains("MBox"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("Sm=\"2\"", "Sm=\"0\"")
+            .replace("Sm=\"3\"", "Sm=\"1\"");
+        format!("{before}ESOP simulated digital IO{io}")
+    });
+    assert_eq!(check(&report).differences.len(), 5);
+    for field in [
+        "mailbox_receive_address",
+        "mailbox_receive_bytes",
+        "mailbox_send_address",
+        "mailbox_send_bytes",
+        "mailbox_protocols",
+    ] {
+        report["slaves"][2][field] = 0.into();
+    }
+    assert!(check(&report).matched);
+    let mut extra = report["slaves"][2].clone();
+    extra["position"] = 3.into();
+    extra["station_address"] = 4100.into();
+    report["slaves"].as_array_mut().unwrap().push(extra);
+    let diff = check(&report).differences;
+    assert_eq!(diff.len(), 2);
+    assert_eq!(diff[1].position, Some(3));
+    assert_eq!(diff[1].observed, true);
 }

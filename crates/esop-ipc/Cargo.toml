@@ -25,5 +25,8 @@ esop-lifecycle-guard = { path = "../esop-lifecycle-guard", optional = true }
 esop-procbuf = { path = "../esop-procbuf", optional = true }
 esop-proto = { path = "../esop-proto", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = "0.6"
+
 [dev-dependencies]
 esop-lifecycle-guard = { path = "../esop-lifecycle-guard", features = ["procbuf"] }

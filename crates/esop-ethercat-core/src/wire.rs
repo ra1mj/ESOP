@@ -8,7 +8,10 @@ pub const ETHERNET_HEADER_LEN: usize = 14;
 pub const ETHERCAT_FRAME_HEADER_LEN: usize = 2;
 pub const DATAGRAM_HEADER_LEN: usize = 10;
 pub const WORKING_COUNTER_LEN: usize = 2;
+/// Existing TX buffer minimum. Keep generated frames and recorded traces stable.
 pub const MIN_ETHERNET_FRAME_LEN: usize = 64;
+/// A MAC can remove the four-byte FCS while preserving Ethernet padding.
+const MIN_RX_WITHOUT_FCS: usize = MIN_ETHERNET_FRAME_LEN - 4;
 pub const MAX_ETHERNET_FRAME_LEN: usize = 1518;
 const DATAGRAM_LENGTH_MASK: u16 = 0x07FF;
 const DATAGRAM_MORE_BIT: u16 = 0x8000;
@@ -205,7 +208,8 @@ impl<'a> FrameView<'a> {
         let payload_end = payload_start.saturating_add(frame_payload_len);
         if payload_end > bytes.len()
             || bytes.len() > MAX_ETHERNET_FRAME_LEN
-            || (bytes.len() != payload_end && bytes.len() != MIN_ETHERNET_FRAME_LEN)
+            || (bytes.len() != payload_end
+                && !matches!(bytes.len(), MIN_RX_WITHOUT_FCS | MIN_ETHERNET_FRAME_LEN))
         {
             return Err(WireError::FrameLengthMismatch);
         }

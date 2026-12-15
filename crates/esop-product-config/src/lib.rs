@@ -897,6 +897,14 @@ impl<
         &self.slave_copy_plans
     }
 
+    /// Bind copies to Domains whose receive quality includes both input and
+    /// output datagrams. Input-only consumers keep the original activation.
+    #[must_use]
+    pub fn with_full_domain_copy_wkc(mut self) -> Self {
+        self.slave_copy_plans.require_full_domain_wkc();
+        self
+    }
+
     pub const fn axis_modes(&self) -> &[OperatingMode; AXES] {
         &self.axis_modes
     }

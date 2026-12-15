@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/esop-ethercat-core",
+    "crates/esop-capture",
     "crates/esop-ethercat-linux-port",
     "crates/esop-ethercat-sim",
     "crates/esop-lifecycle-guard",
@@ -18,6 +19,7 @@ members = [
     "crates/esop-master",
     "crates/esop-cfggen",
     "crates/esop-cli",
+    "integrations/ros2/esop-ros2-supervisor",
 ]
 
 [workspace.package]

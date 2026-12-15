@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "esop-mcu-port"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Polling EtherCAT MAC port for NUCLEO-H743ZI and HPM6750EVK2"
+
+[dependencies]
+esop-ethercat-core = { path = "../../crates/esop-ethercat-core" }
+
+[[example]]
+name = "bus_probe"
+crate-type = ["staticlib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[dev-dependencies]
+esop-ethercat-sim = { path = "../../crates/esop-ethercat-sim" }

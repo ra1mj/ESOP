@@ -10,7 +10,30 @@ CFGGEN_ARTIFACTS := device_inventory.json esop_product_config.h esop_product_con
 SOAK_CYCLES ?= 3600000
 SOAK_CAPTURE_LIMIT ?= 100000
 
-.PHONY: cfggen-master-examples test-master-software test-master-soak test-hardware-probe
+.DEFAULT_GOAL := test-hardware-probe
+
+.PHONY: test-bench-evidence test-mcu test-preempt-rt test-raw-veth
+test-raw-veth:
+	./scripts/test-raw-veth.sh
+
+test-bench-evidence:
+	python3 -m unittest discover -s scripts/tests -p 'test_hil_bench.py'
+
+test-mcu:
+	$(CARGO) test --manifest-path ports/mcu/Cargo.toml --locked
+	$(CARGO) build --manifest-path ports/mcu/Cargo.toml --locked --release --example bus_probe --target thumbv7em-none-eabihf
+	$(CARGO) build --manifest-path ports/mcu/Cargo.toml --locked --release --example bus_probe --target riscv32imafc-unknown-none-elf
+
+test-preempt-rt:
+	./scripts/test-preempt-rt.sh
+
+.PHONY: cfggen-master-examples test-master-software test-master-soak test-hardware-probe test-portable
+
+# Hosted tests on Unix without the Linux-only Aya/eBPF loader. Keep the
+# Linux CI gate intact, including the privileged jobs in .github/workflows.
+test-portable: test-hardware-probe test-bench-evidence
+	$(CARGO) test --locked --workspace --exclude esop-ebpf-runtime --all-features --all-targets
+	$(CARGO) clippy --locked --workspace --exclude esop-ebpf-runtime --all-features --all-targets -- -D warnings
 
 test-hardware-probe:
 	python3 scripts/test-hardware-probe.py --cargo "$(CARGO)"
@@ -23,7 +46,8 @@ test-master-software: cfggen-master-examples
 
 # One hour of virtual bus time at the Q4 1 ms period. This is software evidence.
 test-master-soak:
-	$(CARGO) run --release -p esop-ethercat-linux-port --example r0_r2 -- --backend sim --scenario Q4 --cycles $(SOAK_CYCLES) --capture-limit $(SOAK_CAPTURE_LIMIT) --output-dir build/r0-r2/soak
+	$(CARGO) run --release --locked -p esop-ethercat-linux-port --example r0_r2 -- --backend sim --scenario Q4 --cycles $(SOAK_CYCLES) --capture-limit $(SOAK_CAPTURE_LIMIT) --output-dir build/r0-r2/soak
+	python3 scripts/report-master-soak.py --expected-commit "$$(git rev-parse HEAD)" --cycles $(SOAK_CYCLES)
 
 .PHONY: test test-hil test-ipc test-zenoh test-ebpf-gateway-runtime test-ebpf-raw-port-runtime test-ebpf-process-exit-runtime test-ebpf-oom-runtime test-ebpf-scheduler-migration-runtime test-ebpf-scheduler-runqueue-runtime test-ebpf-softirq-runtime test-ebpf-page-fault-runtime test-ebpf-network-drop-runtime test-ebpf-observability-degradation-runtime check fmt-check lint release no-std bpf-syntax bpf capability-manifest proto-schema cfggen-example cfggen-runtime-example build-report cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification r2-release-gate measurement-import-tests zenoh-check setup-rust ci
 
@@ -92,9 +116,16 @@ no-std:
 	$(CARGO) check -p esop-master-runtime --target $(RUST_TARGET)
 	$(CARGO) check -p esop-ethercat-sim --target $(RUST_TARGET)
 
-# GCC checks the C syntax and ABI declarations without requiring a BPF target.
+# Darwin's default Mach-O target rejects ELF section names such as .maps.
+# Syntax-only checks do not require the LLVM BPF code generator.
+ifeq ($(shell uname -s),Darwin)
+BPF_SYNTAX_CC ?= clang -target bpf
+else
+BPF_SYNTAX_CC ?= gcc
+endif
+
 bpf-syntax:
-	gcc -std=gnu11 -Wall -Wextra -Werror -fsyntax-only -Ibpf bpf/esop_runtime.bpf.c
+	$(BPF_SYNTAX_CC) -std=gnu11 -Wall -Wextra -Werror -fsyntax-only -Ibpf bpf/esop_runtime.bpf.c
 
 # Requires clang, bpftool, kernel BTF, and a Linux kernel with BPF support.
 bpf:
@@ -184,4 +215,4 @@ zenoh-check:
 setup-rust:
 	$(RUSTUP) target add $(RUST_TARGET)
 
-ci: fmt-check check test lint release no-std bpf-syntax capability-manifest proto-schema cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification measurement-import-tests zenoh-check test-master-software test-hardware-probe
+ci: fmt-check test-bench-evidence check test lint release no-std bpf-syntax capability-manifest proto-schema cfggen-build-report performance-report ebpf-gateway-report ebpf-raw-port-report ebpf-process-exit-report ebpf-oom-report ebpf-scheduler-migration-report ebpf-scheduler-runqueue-report ebpf-softirq-report ebpf-page-fault-report ebpf-network-drop-report ebpf-observability-degradation-report r2-qualification measurement-import-tests zenoh-check test-master-software test-hardware-probe

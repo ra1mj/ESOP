@@ -2864,6 +2864,16 @@ impl DcCyclicSync {
                 .is_none_or(|window| window.monitor.is_locked())
     }
 
+    /// Phase lock alone may survive a lost FRMW response. A cycle may only
+    /// claim synchronization after all of its expected samples have committed.
+    pub fn is_locked_for_cycle(&self, cycle: u64) -> bool {
+        self.sync_count != 0
+            && self.last_sync_cycle == cycle
+            && self.last_error.is_none()
+            && self.pending.is_none()
+            && self.is_locked()
+    }
+
     pub const fn last_application_time_ns(&self) -> u64 {
         self.last_application_time_ns
     }
@@ -5251,6 +5261,17 @@ mod tests {
         assert_eq!(sync.sync_count(), 1);
         assert_eq!(sync.monitor().state(), DcLockState::Locked);
         assert_eq!(sync.monitor().offset_ns(), 20);
+        assert!(sync.is_locked_for_cycle(42));
+        assert!(!sync.is_locked_for_cycle(43));
+        sync.prepare(8, 2_020, &mut process_image).unwrap();
+        assert!(!sync.is_locked_for_cycle(42));
+        assert_eq!(
+            sync.finish_receive(43, 8),
+            Err(DcCyclicError::MissingResponse)
+        );
+        assert!(sync.monitor().is_locked());
+        assert!(!sync.is_locked_for_cycle(42));
+        assert!(!sync.is_locked_for_cycle(43));
     }
 
     #[test]

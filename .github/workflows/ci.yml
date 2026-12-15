@@ -34,6 +34,15 @@ jobs:
             qualification/KNOWN_LIMITATIONS.md
           if-no-files-found: error
 
+  ethercat-veth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise both AF_PACKET paths in a private network namespace
+        run: make test-raw-veth
+
   bpf:
     runs-on: ubuntu-24.04
     steps:

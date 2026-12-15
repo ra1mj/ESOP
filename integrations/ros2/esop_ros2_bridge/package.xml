@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>esop_ros2_bridge</name>
+  <version>0.1.0</version>
+  <description>ESOP local IPC to ROS 2 joint feedback and supervised CSP commands</description>
+  <maintainer email="132812352+ra1mj@users.noreply.github.com">ra1mj</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <build_depend>protobuf-compiler</build_depend>
+  <exec_depend>python3-protobuf</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>trajectory_msgs</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>python3-pytest</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

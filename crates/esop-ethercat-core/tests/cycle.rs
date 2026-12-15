@@ -757,6 +757,28 @@ fn polled_receive_drops_a_frame_returned_after_the_deadline() {
 }
 
 #[test]
+fn absolute_rx_cap_is_single_use_and_preserves_outstanding_leases() {
+    let mut master = EthercatMaster::<2, MTU>::new(MasterConfig::new([0xff; 6], [0; 6]));
+    arm_response(&mut master, 63, 42, 2);
+    let mut port = QueuedPort {
+        frames: [response_frame(63, &[1, 2]), ([0; MTU], 0)],
+        next: 0,
+        now_ns: 100,
+        poll_delay_ns: 1,
+    };
+    master.limit_next_polled_rx(100);
+    master.limit_next_polled_rx(101);
+    let first = master.cycle_receive(&mut port, &mut [0; MTU], 42).unwrap();
+    assert!(first.budget_exhausted);
+    assert_eq!(port.next, 0);
+    assert_eq!(master.rx_entry(63).state, RxSlotState::Armed);
+    let second = master.cycle_receive(&mut port, &mut [0; MTU], 42).unwrap();
+    assert_eq!(second.parsed_datagrams, 1);
+    assert!(!second.budget_exhausted);
+    assert_eq!(master.rx_entry(63).state, RxSlotState::Empty);
+}
+
+#[test]
 fn polled_receive_bounds_repeated_bad_frames_even_with_a_frozen_clock() {
     let mut config = MasterConfig::new([0xFF; 6], [1, 2, 3, 4, 5, 6]);
     config.rx_budget_frames = 3;
@@ -782,6 +804,30 @@ fn polled_receive_bounds_repeated_bad_frames_even_with_a_frozen_clock() {
 }
 
 #[test]
+fn dma_receive_charges_invalid_descriptors_even_when_time_stands_still() {
+    let mut config = MasterConfig::new([0xFF; 6], [1, 2, 3, 4, 5, 6]);
+    config.rx_budget_frames = 2;
+    let mut master = EthercatMaster::<2, MTU>::new(config);
+    let mut receive = master.begin_dma_receive_cycle(0, 42);
+    receive.consume_frame(&[], 0, &mut ());
+    assert!(receive.can_consume(0));
+    receive.consume_frame(&[0; MAX_ETHERNET_FRAME_LEN + 1], 0, &mut ());
+    assert!(!receive.can_consume(0));
+    let report = receive.finish(0);
+    assert_eq!(report.corrupt_frames, 2);
+    assert_eq!((report.received_frames, report.received_bytes), (0, 0));
+    assert!(report.budget_exhausted);
+    for code in [
+        EventCode::FrameCorrupt,
+        EventCode::FrameCorrupt,
+        EventCode::RxBudgetExhausted,
+    ] {
+        assert_eq!(master.diagnostics().pop().unwrap().code, code);
+    }
+    assert!(master.begin_dma_receive_cycle(0, 43).can_consume(0));
+}
+
+#[test]
 fn dma_receive_never_parses_past_its_byte_budget() {
     let mut config = MasterConfig::new([0xFF; 6], [1, 2, 3, 4, 5, 6]);
     config.rx_budget_bytes = 90;
@@ -792,6 +838,8 @@ fn dma_receive_never_parses_past_its_byte_budget() {
     let mut receive = master.begin_dma_receive_cycle(0, 42);
     receive.consume_frame(&frames[0].0[..frames[0].1], 1, &mut ());
     receive.consume_frame(&frames[1].0[..frames[1].1], 2, &mut ());
+    assert!(!receive.can_consume(2));
+    receive.consume_frame(&[0; 8], 2, &mut ());
     let report = receive.finish(2);
     assert_eq!(report.received_frames, 1);
     assert_eq!(report.received_bytes, 64);
@@ -1606,4 +1654,45 @@ fn expired_receive_can_reuse_index_only_after_deadline_and_emits_diagnostic() {
         )
         .unwrap();
     assert_eq!(master.rx_entry(12).generation, 2);
+}
+
+#[test]
+fn cyclic_empty_poll_retry_is_generation_scoped_and_bounded_on_a_frozen_clock() {
+    struct LatePort {
+        polls: usize,
+        ready_on: usize,
+    }
+    impl EthercatPort for LatePort {
+        type Error = PortError;
+        fn link_state(&self) -> LinkState {
+            LinkState::Up
+        }
+        fn now_ns(&self) -> u64 {
+            0
+        }
+        fn tx_submit(&mut self, _: &[u8]) -> Result<(), PortError> {
+            Ok(())
+        }
+        fn rx_poll(&mut self, dst: &mut [u8; MTU]) -> Result<RxPoll, PortError> {
+            self.polls += 1;
+            if self.polls != self.ready_on {
+                return Ok(RxPoll::Empty);
+            }
+            let (frame, len) = response_frame(64, &[1, 2]);
+            dst[..len].copy_from_slice(&frame[..len]);
+            Ok(RxPoll::Frame(len))
+        }
+    }
+    for (gen_id, ready_on, polls, frames) in [(42, 3, 4, 1), (42, 10, 5, 0), (41, 3, 1, 0)] {
+        let mut config = MasterConfig::new([0xff; 6], [0; 6]);
+        config.rx_empty_retries = 4;
+        let mut master = EthercatMaster::<2, MTU>::new(config);
+        arm_response(&mut master, 64, gen_id, 2);
+        let mut port = LatePort { polls: 0, ready_on };
+        let report = master.cycle_receive(&mut port, &mut [0; MTU], 42).unwrap();
+        assert_eq!(port.polls, polls);
+        assert_eq!(report.parsed_datagrams, frames);
+        assert_eq!(report.received_frames, frames);
+        assert!(!report.budget_exhausted);
+    }
 }

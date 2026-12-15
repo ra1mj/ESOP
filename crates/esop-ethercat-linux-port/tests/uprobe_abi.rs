@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use esop_ethercat_linux_port::{RawPortOperation, RawPortRxOutcome, RawPortTxOutcome};
 
 unsafe extern "C" {

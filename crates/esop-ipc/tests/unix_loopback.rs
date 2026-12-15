@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
 use esop_ipc::{
-    EndpointError, IpcFrame, IpcHeader, MAX_DATAGRAM_BYTES, MessageKind, PeerMonitor,
-    PeerObservation, PeerPolicy, UnixDatagramEndpoint,
+    EndpointError, IpcFrame, IpcHeader, MAX_DATAGRAM_BYTES, MAX_PAYLOAD_BYTES, MessageKind,
+    PeerMonitor, PeerObservation, PeerPolicy, UnixDatagramEndpoint,
 };
 use std::fs;
 use std::os::unix::net::UnixDatagram;
@@ -84,6 +84,20 @@ fn bidirectional_command_state_and_heartbeat_are_nonblocking() {
 }
 
 #[test]
+fn full_size_datagram_round_trips_between_real_endpoints() {
+    let directory = TestDirectory::new();
+    let (left, right, _, _) = endpoints(&directory);
+    let payload = [0xa5; MAX_PAYLOAD_BYTES];
+    let message = IpcFrame::new(header(MessageKind::Diagnostic, 19, 1, 100), &payload).unwrap();
+    left.send(&message).unwrap();
+    let received = right.receive().unwrap();
+    assert_eq!(received, message);
+    right.send(&received).unwrap();
+    assert_eq!(left.receive().unwrap(), message);
+    assert!(matches!(left.receive(), Err(EndpointError::WouldBlock)));
+}
+
+#[test]
 fn absent_peer_unexpected_source_and_oversized_datagram_are_distinct() {
     let directory = TestDirectory::new();
     let local_path = directory.socket("local.sock");
@@ -106,6 +120,11 @@ fn absent_peer_unexpected_source_and_oversized_datagram_are_distinct() {
     drop(attacker);
     fs::remove_file(&attacker_path).unwrap();
     let peer = UnixDatagram::bind(&peer_path).unwrap();
+    // This raw peer bypasses endpoint setup and must send one extra byte.
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(&peer)
+        .set_send_buffer_size(MAX_DATAGRAM_BYTES + 1)
+        .unwrap();
     peer.send_to(&vec![0; MAX_DATAGRAM_BYTES + 1], &local_path)
         .unwrap();
     assert!(matches!(

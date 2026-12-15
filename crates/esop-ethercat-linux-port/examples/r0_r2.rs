@@ -1,15 +1,15 @@
 //! Portable independent simulation and exact replay of the Linux master path.
 #[path = "support/activation.rs"]
 mod activation;
-#[path = "support/capture.rs"]
-mod capture;
 #[path = "support/evidence.rs"]
 mod evidence;
 #[path = "support/scenario.rs"]
 mod scenario;
 #[global_allocator]
 static ALLOCATOR: activation::CountingAllocator = activation::CountingAllocator;
-use capture::{CaptureBinding, CaptureTrace, RecordingPort, ReplayPort};
+use esop_capture::{
+    CaptureBinding, CaptureTrace, MAX_CAPTURE_RECORDS, RecordingPort, ReplayError, ReplayPort, hex,
+};
 use esop_ethercat_core::{EthercatPort, LinkState, RxPoll, wire::MAX_ETHERNET_FRAME_LEN};
 use esop_ethercat_sim::{Fault, VirtualBus, fixtures};
 use scenario::ScenarioPort;
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 #[derive(Debug)]
 enum BackendError {
     Sim(esop_ethercat_sim::SimError),
-    Replay(capture::ReplayError),
+    Replay(ReplayError),
     LinkDown,
     #[cfg(target_os = "linux")]
     Raw(std::io::Error),
@@ -40,7 +40,7 @@ trait SimModel: EthercatPort<Error = esop_ethercat_sim::SimError> {
     fn advance_model(&mut self, now: u64) -> Result<(), esop_ethercat_sim::SimError>;
     fn inject_model(&mut self, fault: Fault) -> Result<(), esop_ethercat_sim::SimError>;
     fn emergency_model(&mut self) -> Result<(), esop_ethercat_sim::SimError>;
-    fn trace(&self) -> &CaptureTrace;
+    fn trace(&self) -> Option<&CaptureTrace>;
     fn reset_observer(&mut self);
 }
 impl<const SLAVES: usize> SimModel for RecordingPort<VirtualBus<SLAVES>> {
@@ -53,11 +53,13 @@ impl<const SLAVES: usize> SimModel for RecordingPort<VirtualBus<SLAVES>> {
     fn emergency_model(&mut self) -> Result<(), esop_ethercat_sim::SimError> {
         self.port.emergency(0, 0x1000, 1, [1, 2, 3, 4, 5])
     }
-    fn trace(&self) -> &CaptureTrace {
-        &self.trace
+    fn trace(&self) -> Option<&CaptureTrace> {
+        self.trace.as_ref()
     }
     fn reset_observer(&mut self) {
-        self.trace.reset_round_trip();
+        if let Some(trace) = &mut self.trace {
+            trace.reset_round_trip();
+        }
     }
 }
 enum Backend {
@@ -65,6 +67,16 @@ enum Backend {
     Replay(Box<ReplayPort>, bool),
     #[cfg(target_os = "linux")]
     Raw(Box<RecordingPort<esop_ethercat_linux_port::LinuxRawPort>>),
+}
+impl Backend {
+    fn trace(&self) -> Option<&CaptureTrace> {
+        match self {
+            Self::Sim(p, _) => p.trace(),
+            Self::Replay(p, _) => Some(p.trace()),
+            #[cfg(target_os = "linux")]
+            Self::Raw(p) => p.trace.as_ref(),
+        }
+    }
 }
 impl EthercatPort for Backend {
     type Error = BackendError;
@@ -195,16 +207,15 @@ impl ScenarioPort for Backend {
             Self::Sim(p, _) => p.reset_observer(),
             Self::Replay(p, _) => p.reset_round_trip(),
             #[cfg(target_os = "linux")]
-            Self::Raw(p) => p.trace.reset_round_trip(),
+            Self::Raw(p) => {
+                if let Some(trace) = &mut p.trace {
+                    trace.reset_round_trip();
+                }
+            }
         }
     }
     fn observed_round_trip_ns(&self) -> Option<u64> {
-        match self {
-            Self::Sim(p, _) => p.trace().observed_round_trip_ns(),
-            Self::Replay(p, _) => p.observed_round_trip_ns(),
-            #[cfg(target_os = "linux")]
-            Self::Raw(p) => p.trace.observed_round_trip_ns(),
-        }
+        self.trace()?.observed_round_trip_ns()
     }
     fn motion_allowed(&self) -> bool {
         match self {
@@ -216,7 +227,22 @@ impl ScenarioPort for Backend {
 }
 
 fn main() {
-    if let Err(error) = execute() {
+    // The debug 32-slave simulator keeps large by-value temporaries alive.
+    // Decide from the resolved capacity, including Cargo feature unification.
+    let result = if cfg!(debug_assertions) && esop_ethercat_core::MAX_MAILBOX_BYTES > 128 {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(execute)
+            .map_err(|e| format!("cannot start scenario thread: {e}"))
+            .and_then(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+    } else {
+        execute()
+    };
+    if let Err(error) = result {
         eprintln!("r0_r2: {error}");
         std::process::exit(1);
     }
@@ -281,28 +307,25 @@ fn execute() -> Result<(), String> {
     if cycles > 3_600_000_000_000 / shape.metadata.base_period_ns {
         return Err("requested virtual run exceeds one hour".into());
     }
-    let hash = shape
-        .metadata
-        .config_sha256
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let hash = hex(&shape.metadata.config_sha256);
     let binding = CaptureBinding::new(
         hash,
         scenario.clone(),
         shape.metadata.base_period_ns,
         cycles,
     );
+    let recording = || {
+        let limit = capture_limit.unwrap_or(
+            (cycles as usize * 12 + shape.topology.slave_count as usize * 4096 + 20_000)
+                .min(MAX_CAPTURE_RECORDS),
+        );
+        CaptureTrace::new_observed(binding.clone(), limit)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    };
     let mut port = match backend.as_str() {
         "sim" => {
-            let trace = CaptureTrace::new(
-                binding.clone(),
-                capture_limit.unwrap_or(
-                    (cycles as usize * 12 + shape.topology.slave_count as usize * 4096 + 20_000)
-                        .min(500_000),
-                ),
-            )
-            .map_err(|e| format!("{e:?}"))?;
+            let trace = recording()?;
             match scenario.as_str() {
                 "Q1" | "q1" => Backend::Sim(
                     Box::new(RecordingPort {
@@ -347,7 +370,7 @@ fn execute() -> Result<(), String> {
         }
         "replay" => Backend::Replay(
             Box::new(ReplayPort::new(
-                CaptureTrace::load(
+                CaptureTrace::load_observed(
                     &pcap.ok_or("--pcap required")?,
                     &sidecar.ok_or("--sidecar required")?,
                     &binding,
@@ -364,16 +387,7 @@ fn execute() -> Result<(), String> {
                         &iface.ok_or("--iface required")?,
                     )
                     .map_err(|e| format!("{e:?}"))?,
-                    trace: CaptureTrace::new(
-                        binding.clone(),
-                        capture_limit.unwrap_or(
-                            (cycles as usize * 12
-                                + shape.topology.slave_count as usize * 4096
-                                + 20_000)
-                                .min(500_000),
-                        ),
-                    )
-                    .map_err(|e| format!("{e:?}"))?,
+                    trace: recording()?,
                 }))
             }
             #[cfg(not(target_os = "linux"))]
@@ -392,7 +406,6 @@ fn execute() -> Result<(), String> {
     };
     let topology_bytes=serde_json::to_vec_pretty(&serde_json::json!({"schema_version":"esop.software-topology.v1","scenario":topology_scenario,"period_ns":shape.metadata.base_period_ns,"topology":topology})).map_err(|e|e.to_string())?;
     use sha2::{Digest, Sha256};
-    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let commit = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -426,40 +439,29 @@ fn execute() -> Result<(), String> {
     .with_sdo_capacity(8, 1024);
     activation::reset();
     let started = std::time::Instant::now();
-    let mut result = scenario::run(&mut port, &scenario, cycles, &mode, &mut collector)?;
+    let result = scenario::run(&mut port, &scenario, cycles, &mode, &mut collector);
+    if let Backend::Replay(replay, _) = &port
+        && let Some(first) = replay.first_error()
+    {
+        return Err(format!("replay failed: {first}"));
+    }
+    let mut result = result?;
     let allocations = activation::counts();
     result.software_scenario_passed &= allocations.total() == 0;
     std::fs::create_dir_all(&output).map_err(|e| e.to_string())?;
-    match &port {
-        Backend::Sim(p, _) => {
-            p.trace()
-                .write(&output.join("trace.pcap"), &output.join("trace.json"))
-                .map_err(|e| format!("{e:?}"))?;
-        }
-        Backend::Replay(p, _) => p.finish().map_err(|e| format!("{e:?}"))?,
-        #[cfg(target_os = "linux")]
-        Backend::Raw(p) => {
-            p.trace
-                .write(&output.join("trace.pcap"), &output.join("trace.json"))
-                .map_err(|e| format!("{e:?}"))?;
-        }
+    let trace = port.trace().ok_or("missing capture trace")?;
+    if let Backend::Replay(p, _) = &port {
+        p.finish().map_err(|e| e.to_string())?;
+    } else {
+        trace
+            .write(&output.join("trace.pcap"), &output.join("trace.json"))
+            .map_err(|e| e.to_string())?;
     }
-    match &port {
-        Backend::Sim(p, _) => {
-            collector.adopt_wire_summary(p.trace().digest_bytes(), p.trace().total_records());
-            collector.record_capture_loss(p.trace().lost_records());
-            let _ = p.trace().digest();
-        }
-        Backend::Replay(p, _) => {
-            collector.adopt_wire_summary(p.digest_bytes(), p.total_records());
-            let _ = p.digest();
-        }
-        #[cfg(target_os = "linux")]
-        Backend::Raw(p) => {
-            collector.adopt_wire_summary(p.trace.digest_bytes(), p.trace.total_records());
-            collector.record_capture_loss(p.trace.lost_records());
-        }
-    }
+    collector.adopt_wire_summary(
+        trace.digest_bytes().ok_or("missing wire digest")?,
+        trace.total_records(),
+    );
+    collector.record_capture_loss(trace.lost_records());
     let measurements = collector.finish(
         started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
         allocations.allocations,
@@ -478,18 +480,12 @@ fn execute() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     std::fs::write(output.join("config.json"), config).map_err(|e| e.to_string())?;
     std::fs::write(output.join("topology.json"), &topology_bytes).map_err(|e| e.to_string())?;
-    let capture_policy = match &port {
-        Backend::Sim(p, _) => {
-            serde_json::json!({"policy":if p.trace().lost_records()==0 {"complete"}else{"bounded_prefix"},"recorded_frames":p.trace().frames().len(),"total_frames":p.trace().total_records(),"lost_records":p.trace().lost_records()})
-        }
-        Backend::Replay(p, _) => {
-            serde_json::json!({"policy":"complete","recorded_frames":p.frames().len(),"total_frames":p.total_records(),"lost_records":0})
-        }
-        #[cfg(target_os = "linux")]
-        Backend::Raw(p) => {
-            serde_json::json!({"policy":if p.trace.lost_records()==0 {"complete"}else{"bounded_prefix"},"recorded_frames":p.trace.frames().len(),"total_frames":p.trace.total_records(),"lost_records":p.trace.lost_records()})
-        }
-    };
+    let capture_policy = serde_json::json!({
+        "policy": if trace.lost_records() == 0 { "complete" } else { "bounded_prefix" },
+        "recorded_frames": trace.frames().len(),
+        "total_frames": trace.total_records(),
+        "lost_records": trace.lost_records(),
+    });
     std::fs::write(
         output.join("capture-policy.json"),
         serde_json::to_vec_pretty(&capture_policy).map_err(|e| e.to_string())?,

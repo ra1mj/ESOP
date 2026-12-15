@@ -183,6 +183,7 @@ pub struct SlaveCopyPlan {
     source_len: usize,
     target_len: usize,
     source_expected_wkc: u16,
+    source_full_wkc: u16,
     source_period_ticks: u32,
     source_phase_ticks: u32,
     target_period_ticks: u32,
@@ -216,6 +217,7 @@ impl SlaveCopyPlan {
         source_len: 0,
         target_len: 0,
         source_expected_wkc: 0,
+        source_full_wkc: 0,
         source_period_ticks: 1,
         source_phase_ticks: 0,
         target_period_ticks: 1,
@@ -302,6 +304,7 @@ impl SlaveCopyPlan {
             source_len: source_info.config.process_image_len,
             target_len: target_info.config.process_image_len,
             source_expected_wkc: source_info.input_expected_wkc,
+            source_full_wkc: source_info.expected_wkc,
             source_period_ticks: source_info.config.period_ticks,
             source_phase_ticks: source_info.config.phase_ticks,
             target_period_ticks: target_info.config.period_ticks,
@@ -557,6 +560,15 @@ impl<const PLANS: usize> SlaveCopyPlanSet<PLANS> {
 
     pub fn plans(&self) -> &[SlaveCopyPlan] {
         &self.plans[..self.count]
+    }
+
+    /// Select the registry's total WKC for receive owners that track every
+    /// datagram, including LWR. The default matches input-only segments from
+    /// [DomainRegistry::copy_domain_segments]. Each plan accepts one exact WKC.
+    pub fn require_full_domain_wkc(&mut self) {
+        for plan in &mut self.plans[..self.count] {
+            plan.source_expected_wkc = plan.source_full_wkc;
+        }
     }
 
     pub fn push(&mut self, plan: SlaveCopyPlan) -> Result<(), SlaveCopyPlanSetError> {

@@ -200,7 +200,7 @@ impl<const BYTES: usize, const SEGMENTS: usize> Domain<BYTES, SEGMENTS> {
                     .ok()
                     .and_then(|offset| self.logical_address.checked_add(offset))
                     == Some(header.address)
-                && matches!(header.command, Command::Lrd | Command::Lrw)
+                && matches!(header.command, Command::Lrd | Command::Lwr | Command::Lrw)
         }) else {
             return false;
         };
@@ -240,10 +240,16 @@ impl<const BYTES: usize, const SEGMENTS: usize> Domain<BYTES, SEGMENTS> {
             return Err(DomainError::PayloadLengthMismatch);
         }
 
-        let end = segment.input_offset + segment.len;
-        self.staging[self.active_page][segment.input_offset..end].copy_from_slice(payload);
         self.received_mask |= bit;
         self.actual_wkc = self.actual_wkc.saturating_add(working_counter);
+        // Direct staging must enforce the same per-datagram contract as RX.
+        // Opposite errors (or a saturated sum) can hide behind a correct total.
+        if working_counter != segment.expected_wkc {
+            self.wkc_mismatch_seen = true;
+        } else {
+            let end = segment.input_offset + segment.len;
+            self.staging[self.active_page][segment.input_offset..end].copy_from_slice(payload);
+        }
         Ok(())
     }
 
@@ -332,6 +338,56 @@ mod tests {
             address: 0x1000,
             length: 2,
             last: true,
+        }
+    }
+
+    #[test]
+    fn per_segment_wkc_errors_cannot_cancel_or_hide_behind_saturation() {
+        for (expected, actual) in [
+            ([1, 1], [0, 2]),
+            ([u16::MAX - 1, 1], [u16::MAX, 1]),
+            ([1, 1], [1, 0]),
+        ] {
+            let mut domain = Domain::<4, 2>::new(0x1000);
+            for (i, expected_wkc) in expected.into_iter().enumerate() {
+                domain
+                    .add_segment(DomainSegment {
+                        datagram_index: i as u8 + 1,
+                        input_offset: 2 * i,
+                        len: 2,
+                        expected_wkc,
+                    })
+                    .unwrap();
+            }
+            for (generation, counters) in [(1, expected), (2, actual), (3, expected)] {
+                domain.begin_receive(generation).unwrap();
+                for (i, wkc) in counters.into_iter().enumerate() {
+                    let mut h = header(i as u8 + 1);
+                    h.address += 2 * i as u32;
+                    domain
+                        .stage_datagram(generation, h, &[generation as u8; 2], wkc)
+                        .unwrap();
+                }
+                let good = generation != 2;
+                assert_eq!(
+                    domain
+                        .finish_receive(generation, generation.into())
+                        .unwrap(),
+                    good
+                );
+                assert_eq!(
+                    domain.quality().actual_wkc,
+                    counters[0].saturating_add(counters[1])
+                );
+                assert_eq!(
+                    domain.quality().consecutive_wkc_mismatches,
+                    u16::from(!good)
+                );
+                assert_eq!(
+                    domain.input(),
+                    &[if good { generation as u8 } else { 1 }; 4]
+                );
+            }
         }
     }
 

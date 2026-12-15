@@ -1,0 +1,51 @@
+{
+  "schema_version": "esop.external-regression.v1",
+  "upstream": "ethercrab-rs/ethercrab",
+  "revision": "494519ac57a0303f7f78ce846d80b169d8a91a24",
+  "hardware_qualified": false,
+  "captures": [
+    {
+      "path": "tests/replay-dc.pcapng",
+      "sha256": "681b17f2824ca13780c6fbcc0734746b42214ac53a8bb5c62fa12a6fdd2c8101",
+      "packets": 4048,
+      "ethercat_packets": 4048,
+      "counts": {
+        "datagrams": 6124,
+        "dc_time_datagrams": 714,
+        "decoded": 4048,
+        "first_rejection": null,
+        "frames_with_process_data": 514,
+        "matched_pairs": 2024,
+        "rejected": 0,
+        "rx": 2024,
+        "tx": 2024,
+        "unmatched_rx": 0,
+        "unmatched_tx": 0,
+        "unselected": 0
+      }
+    },
+    {
+      "path": "dumps/twincat-akd-nc-mode.pcapng",
+      "sha256": "1825dd77c2ca9d754015f48c9b607aa6d036905ea04520f87c36ef9d38205a74",
+      "packets": 22298,
+      "ethercat_packets": 18793,
+      "counts": {
+        "datagrams": 18872,
+        "dc_time_datagrams": 16383,
+        "decoded": 18784,
+        "first_rejection": [
+          3045,
+          "DatagramLengthOutOfBounds"
+        ],
+        "frames_with_process_data": 0,
+        "matched_pairs": 9065,
+        "rejected": 9,
+        "rx": 9258,
+        "tx": 9526,
+        "unmatched_rx": 193,
+        "unmatched_tx": 461,
+        "unselected": 0
+      }
+    }
+  ]
+}

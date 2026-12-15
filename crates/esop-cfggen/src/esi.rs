@@ -1678,7 +1678,7 @@ mod tests {
                 "CapacityTooSmall(Send)",
             ),
             (
-                r##"<Sm StartAddress="#x1000" DefaultSize="129" ControlByte="#x26">MBoxOut</Sm>
+                r##"<Sm StartAddress="#x1000" DefaultSize="1025" ControlByte="#x26">MBoxOut</Sm>
 <Sm StartAddress="#x1100" DefaultSize="32" ControlByte="#x22">MBoxIn</Sm>"##,
                 "CapacityExceeded(Send)",
             ),

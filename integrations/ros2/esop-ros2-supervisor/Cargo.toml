@@ -1,0 +1,14 @@
+[package]
+name = "esop-ros2-supervisor"
+version = "0.1.0"
+description = "Host-side ROS 2 state projection and supervised CSP command intake"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+esop-command-gateway = { path = "../../../crates/esop-command-gateway" }
+esop-ipc = { path = "../../../crates/esop-ipc", features = ["payloads"] }
+esop-procbuf = { path = "../../../crates/esop-procbuf" }
+esop-proto = { path = "../../../crates/esop-proto" }
+libc = "0.2.189"

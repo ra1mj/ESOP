@@ -91,6 +91,39 @@ fn golden_broadcast_response_counts_real_escs_and_advances_adp() {
 }
 
 #[test]
+fn dc_difference_broadcast_combines_sign_magnitude_and_saturates_extremes() {
+    let mut bus = VirtualBus::<3>::new(fixtures::dual_axis_io()).unwrap();
+    for (nanoseconds, expected) in [
+        (-10, 0x8000_000au32),
+        (10, 10),
+        (i64::MIN, 0xffff_ffff),
+        (i64::MAX, 0x7fff_ffff),
+    ] {
+        bus.inject(Fault::DcOffset {
+            slave: 1,
+            nanoseconds,
+        })
+        .unwrap();
+        let response = exchange(&mut bus, 7, 0, 0x092c, &[0; 4]);
+        assert_eq!(data(&response), &expected.to_le_bytes());
+        assert_eq!(wkc(&response), 2);
+        assert_eq!(&response[18..20], &3u16.to_le_bytes());
+    }
+    bus.inject(Fault::DcOffset {
+        slave: 0,
+        nanoseconds: 4,
+    })
+    .unwrap();
+    bus.inject(Fault::DcOffset {
+        slave: 1,
+        nanoseconds: -3,
+    })
+    .unwrap();
+    let response = exchange(&mut bus, 7, 0, 0x092c, &[0; 4]);
+    assert_eq!(data(&response), &0x8000_0007u32.to_le_bytes());
+}
+
+#[test]
 fn auto_increment_station_assignment_fixed_read_and_readwrite_are_stateful() {
     let mut bus = VirtualBus::<3>::new(fixtures::dual_axis_io()).unwrap();
     for i in 0..3 {
@@ -457,4 +490,24 @@ fn application_uses_standard_coe_mapping_descriptors_after_real_remapping() {
         &data(&exchange(&mut bus, 10, 0x1007, 0, &[0; 15]))[..9],
         &[0x34, 0x12, 0, 0, 0x27, 0, 8, 0, 0]
     );
+}
+
+#[test]
+fn epoch_alignment_refuses_queued_datagrams_and_never_advances_devices() {
+    let mut bus = VirtualBus::<3>::new(fixtures::dual_axis_io()).unwrap();
+    bus.advance_to(10).unwrap();
+    bus.tx_submit(&frame(7, 0, 0x130, &[0; 2])).unwrap();
+    assert_eq!(
+        bus.rebase_idle(2_000_000_000),
+        Err(SimError::InvalidConfiguration)
+    );
+    assert_eq!(bus.now_ns(), 10);
+    assert!(matches!(
+        bus.rx_poll(&mut [0; MAX_ETHERNET_FRAME_LEN]),
+        Ok(RxPoll::Frame(_))
+    ));
+    let before = bus.slave(0).unwrap();
+    bus.rebase_idle(2_000_000_000).unwrap();
+    assert_eq!(bus.slave(0).unwrap(), before);
+    assert_eq!(bus.rebase_idle(10), Err(SimError::TimeRegression));
 }

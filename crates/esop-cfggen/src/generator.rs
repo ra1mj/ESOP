@@ -32,6 +32,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+pub mod probe;
+
 const PRODUCT_SCHEMA: &str = "esop.product.v1";
 const MAX_DOMAINS: usize = 16;
 const MAX_DATAGRAMS_PER_DOMAIN: usize = 2;
@@ -328,6 +330,7 @@ pub struct GenerationSummary {
 struct GeneratedArtifacts {
     files: BTreeMap<&'static str, Vec<u8>>,
     summary: GenerationSummary,
+    slaves: Vec<GeneratedSlave>,
 }
 
 pub fn generate(input: &Path, output: &Path) -> Result<GenerationSummary> {
@@ -344,7 +347,10 @@ fn build_artifacts(input: &Path) -> Result<GeneratedArtifacts> {
             source,
         })?;
     normalize_and_validate_manifest(&mut manifest)?;
-    let base = input.parent().unwrap_or_else(|| Path::new("."));
+    let base = input
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let resolved = resolve_slaves(base, &manifest.slaves)?;
     let BuiltDomainPlan {
         mut registry,
@@ -597,6 +603,7 @@ fn build_artifacts(input: &Path) -> Result<GeneratedArtifacts> {
     files.insert("procbuf_layout.json", pretty_json(&procbuf_layout)?);
     files.insert("robot_build_input.json", pretty_json(&build_input)?);
     Ok(GeneratedArtifacts {
+        slaves: generated_slaves,
         summary: GenerationSummary {
             config_sha256,
             artifact_count: files.len(),
@@ -2747,8 +2754,14 @@ fn sha256_json(value: &impl Serialize) -> Result<String> {
     let bytes = serde_json::to_vec(value).map_err(|error| {
         GeneratorError::Invalid(format!("cannot canonicalize JSON for hashing: {error}"))
     })?;
-    let digest = Sha256::digest(bytes);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(sha256_bytes(&bytes))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn reject_duplicates<T: Ord + Clone>(values: &[T], label: &str) -> Result<()> {

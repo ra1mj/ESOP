@@ -1,13 +1,14 @@
 use esop_ethercat_core::{
-    EthercatPort, EthercatState, ExplicitRecoveryKind, ExplicitRecoveryPhase,
-    ReconfigureSlavePhase, RescanPhase, SdoAccess, SdoError, SdoRequestError, SdoRequestPhase,
-    StartupPhase, StateRequestPhase,
+    ControlError, DcCyclicError, DcLockState, EthercatPort, EthercatState, ExplicitRecoveryKind,
+    ExplicitRecoveryPhase, ReconfigureSlavePhase, RescanPhase, SdoAccess, SdoError,
+    SdoRequestError, SdoRequestPhase, StartupPhase, StateRequestPhase,
 };
-use esop_ethercat_sim::{SlaveConfig, SlaveKind, VirtualBus, fixtures};
+use esop_ethercat_sim::{Fault, SimError, SlaveConfig, SlaveKind, VirtualBus, fixtures};
 use esop_lifecycle_guard::{LifecycleState, MotionPermit};
 use esop_master_runtime::{
-    CycleInputs, MasterRuntime, MasterRuntimeConfig, MasterShutdownError, MasterShutdownStatus,
-    MasterStartup, MasterStartupConfig, MasterStartupPhase,
+    CycleInputs, DEFAULT_REGISTER_DATAGRAM_INDEX, MasterDcSyncWindow, MasterRuntime,
+    MasterRuntimeConfig, MasterShutdownError, MasterShutdownStatus, MasterStartup,
+    MasterStartupConfig, MasterStartupError, MasterStartupPhase,
 };
 use esop_procbuf::{ProcBuf, ProcBufDimensions, describe_layout};
 use esop_product_config::{
@@ -257,6 +258,16 @@ fn pure_io_without_coe_or_dc_transfers_non_byte_aligned_bit_pdos() {
 
     let boot_id = 0x1001;
     let procbuf = ProcBuf::<0, 8, 1, 16>::new(product.metadata.robot_id, boot_id);
+    let invalid = MasterStartupConfig {
+        dc_sync_window: Some(MasterDcSyncWindow::new(100)),
+        ..MasterStartupConfig::new()
+    };
+    assert!(matches!(
+        MasterStartup::<1, 1, 0, 64, 8>::start::<SimError>(&product, boot_id, 1_000, invalid),
+        Err(MasterStartupError::DcCyclic(
+            DcCyclicError::InvalidConfiguration
+        ))
+    ));
     let mut startup = MasterStartup::<1, 1, 0, 64, 8>::start::<esop_ethercat_sim::SimError>(
         &product,
         boot_id,
@@ -320,6 +331,18 @@ fn pure_io_without_coe_or_dc_transfers_non_byte_aligned_bit_pdos() {
 
 #[test]
 fn eight_slave_mixed_fixed_assignment_and_configurable_network_runs_motion_and_io() {
+    // Debug builds move the full simulator and request pools by value.
+    // Use the same stack budget as the 32-slave fixture.
+    std::thread::Builder::new()
+        .name("mixed-8-slaves".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_eight_slave_mixed)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn run_eight_slave_mixed() {
     // 8 slaves:
     // - 0, 1: Configurable CiA 402 drives (DC enabled, 0 = ref clock)
     // - 2, 3: Assignment-only CoE IO slaves selecting Fixed PDO 0x1601 + 0x1a01
@@ -886,6 +909,232 @@ fn run_thirty_two_slave_q1() {
 }
 
 #[test]
+fn dc_window_preflights_indices_limits_and_counters_before_bus_access() {
+    let product = &r0_r2_csp::PRODUCT_CONFIG;
+    let base = MasterStartupConfig::new();
+    let window = MasterDcSyncWindow::new(100);
+    let startup_error = |window| {
+        MasterStartup::<3, 2, 2, 512, 64>::start::<SimError>(
+            product,
+            1,
+            1_000,
+            MasterStartupConfig {
+                dc_sync_window: Some(window),
+                ..base
+            },
+        )
+        .err()
+    };
+    assert!(base.dc_sync_window.is_none());
+    for invalid in [
+        MasterDcSyncWindow::new(0),
+        MasterDcSyncWindow::new(0x8000_0000),
+        MasterDcSyncWindow {
+            lock_good_cycles: 0,
+            ..window
+        },
+        MasterDcSyncWindow {
+            unlock_bad_cycles: 0,
+            ..window
+        },
+    ] {
+        assert!(matches!(
+            startup_error(invalid),
+            Some(MasterStartupError::DcCyclic(
+                DcCyclicError::InvalidConfiguration
+            ))
+        ));
+    }
+    assert!(matches!(
+        startup_error(MasterDcSyncWindow {
+            datagram_index: base.dc_datagram_index,
+            ..window
+        }),
+        Some(MasterStartupError::DcCyclic(
+            DcCyclicError::DuplicateDatagramIndex
+        ))
+    ));
+    for datagram_index in [
+        product.datagrams[0].spec.index,
+        base.monitor_datagram_index,
+        DEFAULT_REGISTER_DATAGRAM_INDEX,
+    ] {
+        assert!(matches!(
+            startup_error(MasterDcSyncWindow {
+                datagram_index,
+                ..window
+            }),
+            Some(MasterStartupError::Control(
+                ControlError::ReservedDatagramIndex
+            ))
+        ));
+    }
+}
+
+#[test]
+fn dc_window_rejects_unplanned_dc_responder_at_configuration_barrier() {
+    let mut configs = fixtures::extended_dual_axis_io();
+    configs[2].dc = true;
+    let mut bus = VirtualBus::<3>::new(configs).unwrap();
+    let mut startup = MasterStartup::<3, 2, 2, 512, 64>::start::<SimError>(
+        &r0_r2_csp::PRODUCT_CONFIG,
+        1,
+        1_000,
+        MasterStartupConfig {
+            dc_sync_window: Some(MasterDcSyncWindow::new(100)),
+            ..MasterStartupConfig::new()
+        },
+    )
+    .unwrap();
+    let outcome = startup.run_until_ready(&mut bus, 12_000, |port, dt| port.advance_by(dt));
+    assert!(
+        matches!(
+            outcome,
+            Err(MasterStartupError::DcWindowTopologyMismatch { position: 2 })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(startup.phase(), MasterStartupPhase::Faulted);
+}
+
+#[test]
+fn dc_window_tracks_follower_drift_and_gates_motion_on_mixed_bus() {
+    let product = &r0_r2_csp::PRODUCT_CONFIG;
+    let mut bus = VirtualBus::<3>::new(fixtures::extended_dual_axis_io()).unwrap();
+    let procbuf = ProcBuf::<2, 16, 2, 64>::new(product.metadata.robot_id, 1);
+    let mut startup = MasterStartup::<3, 2, 2, 512, 64>::start::<SimError>(
+        product,
+        1,
+        1_000,
+        MasterStartupConfig {
+            dc_sync_window: Some(MasterDcSyncWindow {
+                // The control pool would normally lease index 220 first.
+                datagram_index: 220,
+                ..MasterDcSyncWindow::new(100)
+            }),
+            ..MasterStartupConfig::new()
+        },
+    )
+    .unwrap();
+    startup
+        .run_until_ready(&mut bus, 12_000, |port, dt| port.advance_by(dt))
+        .unwrap();
+    let mut ready = startup.finish::<8, 1024, 16, 64, 64, 8>(&procbuf).unwrap();
+    let mut storage = ready.build_domain_storage::<512, 4>().unwrap();
+    bus.advance_by(1_000_000).unwrap();
+    let origin = bus.now_ns();
+    let mut runtime = ready
+        .bind(
+            &mut storage,
+            &procbuf,
+            &mut bus,
+            origin,
+            MasterRuntimeConfig::standard(),
+        )
+        .unwrap();
+    let plan = runtime.dc().sync_window_datagram_plan().unwrap();
+    assert_eq!(plan.index, 220);
+    assert_eq!(plan.expected_wkc, 2);
+    assert_eq!(plan.payload_offset, 8);
+    assert_eq!(
+        runtime.dc().sync_window_monitor().unwrap().sample_count(),
+        0
+    );
+    let step =
+        |runtime: &mut MasterRuntime<3, 2, 2, 512, 4, 16, 64, 8, 1024, 64, 8, 8, 4, 16, 64>,
+         bus: &mut VirtualBus<3>| {
+            bus.advance_by(1_000_000).unwrap();
+            let now = bus.now_ns();
+            runtime.run_cycle(bus, now, CycleInputs::standby()).unwrap()
+        };
+    // The third station does not support DC. It still advances the BRD ADP.
+    bus.inject(Fault::DcOffset {
+        slave: 1,
+        nanoseconds: -100,
+    })
+    .unwrap();
+    for _ in 0..48 {
+        step(&mut runtime, &mut bus);
+    }
+    let monitor = runtime.dc().sync_window_monitor().unwrap();
+    assert_eq!(monitor.raw_difference(), 0x8000_0064);
+    assert_eq!(monitor.sample_count(), 48);
+    assert!(runtime.snapshot().gates_ready);
+    assert!(runtime.snapshot().dc_locked);
+    let now = bus.now_ns();
+    runtime
+        .request_motion_permit(
+            MotionPermit {
+                boot_id: 1,
+                source_id: 1,
+                permit_epoch: 1,
+                sequence: 1,
+                expires_at_ns: now + 100_000_000,
+                axis_mask: 0b11,
+                authority: 1,
+                reserved: [0; 3],
+                policy_version: 1,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(runtime.snapshot().lifecycle_state, LifecycleState::Active);
+    bus.inject(Fault::DcOffset {
+        slave: 1,
+        nanoseconds: 101,
+    })
+    .unwrap();
+    step(&mut runtime, &mut bus);
+    assert!(runtime.dc().monitor().is_locked());
+    assert_eq!(
+        runtime.dc().sync_window_monitor().unwrap().state(),
+        DcLockState::Degraded
+    );
+    assert!(!runtime.snapshot().dc_locked);
+    assert!(!runtime.snapshot().gates_ready);
+    assert_eq!(runtime.snapshot().lifecycle_state, LifecycleState::Stopping);
+    assert!(!runtime.snapshot().motion_permit_active);
+    step(&mut runtime, &mut bus);
+    let monitor = runtime.dc().sync_window_monitor().unwrap();
+    assert_eq!(monitor.state(), DcLockState::Unlocked);
+    assert_eq!(monitor.loss_count(), 1);
+    bus.inject(Fault::DcOffset {
+        slave: 1,
+        nanoseconds: 0,
+    })
+    .unwrap();
+    for _ in 0..2 {
+        step(&mut runtime, &mut bus);
+        assert!(!runtime.snapshot().dc_locked);
+    }
+    step(&mut runtime, &mut bus);
+    assert!(runtime.snapshot().dc_locked);
+    assert_ne!(runtime.snapshot().lifecycle_state, LifecycleState::Active);
+    assert!(!runtime.snapshot().motion_permit_active);
+    assert_eq!(
+        runtime.dc().sync_window_monitor().unwrap().recovery_count(),
+        1
+    );
+
+    // A BRD with bad WKC must discard the matching FRMW sample too.
+    let before = runtime.dc().sync_count();
+    bus.inject(Fault::WorkingCounterNextResponse {
+        datagram: 1,
+        value: 3,
+    })
+    .unwrap();
+    let result = step(&mut runtime, &mut bus);
+    assert_eq!(result.service_report.received().report.wkc_mismatches, 1);
+    assert_eq!(runtime.dc().sync_count(), before);
+    assert_eq!(
+        runtime.dc().sync_window_monitor().unwrap().missing_count(),
+        1
+    );
+    assert!(!runtime.snapshot().dc_locked);
+    assert!(!runtime.snapshot().gates_ready);
+}
+
+#[test]
 fn runtime_op_only_state_requests_reconfigure_rescan_and_bounded_shutdown() {
     let product = &r0_r2_csp::PRODUCT_CONFIG;
     let mut bus = VirtualBus::<3>::new(fixtures::extended_dual_axis_io()).expect("3-slave bus");
@@ -920,6 +1169,7 @@ fn runtime_op_only_state_requests_reconfigure_rescan_and_bounded_shutdown() {
             MasterRuntimeConfig::standard(),
         )
         .expect("bind 3-slave runtime");
+    assert!(runtime.dc().sync_window_monitor().is_none());
 
     let mut cycle = 0u64;
     let step =

@@ -39,7 +39,7 @@ flowchart TB
    - 离线编译器 `esop-cfggen` 与运行时 `DomainRegistry` 预先计算 `FramePlanSet` 与最小公倍数超周期调度表 `ScheduleTable`（`O(1)` 到期位掩码索引），不在周期热路径做动态拆包。
    - 线上帧编解码全部采用显式小端字节切片读写，严禁对网络缓冲区解引用 `#[repr(packed)]` 结构。
    - `RxIndexTable` 按线序 `index` 执行 `O(1)` 匹配，严格核对代次（`generation`）、截止期、命令码、高 16 位寄存器偏移（`ADO`）、地址递增策略（`ADP` 与全总线转发计数解耦）及工作计数器策略（`RxWorkingCounterPolicy`）。
-   - `Domain` 采用双页暂存缓冲：仅当同代全部分段无重复、无超长且 `actual_wkc == expected_wkc` 时才原子提交新输入镜像；半帧、超时或 WKC 失配帧绝不部分提交，仅累加连续失配诊断计数与输入龄期。
+   - `Domain` 采用双页暂存缓冲：同一代的分段须全部到齐、无重复且长度匹配，每段 WKC 及总 WKC 均符合预期才能提交。半帧、超时或 WKC 失配时保留上一次已提交的输入，标记失效并增加输入龄期。显式 WKC 失配按代计数。周期帧代号按 16 位自然回绕，接收端与前一拍发送端保持一致，包括代号 0。
 3. **周期预算与服务优先级仲裁**：
    - 每个实时拍严格优先保证到期 `Domain`（`LWR`/`LRD`/`LRW`）与分布式时钟（`DcCyclicSync` `FRMW` 及可选 `0x092c` 同步窗 `BRD`）收发。
    - 控制面流量受单槽在途控制请求租约（`ControlRequestPool` 线序索引与协议动作索引解耦，在途请求严禁重发）及每拍帧数、字节数、纳秒三重接收预算约束。
@@ -92,7 +92,7 @@ flowchart TB
 | 配置生成与监督诊断 | `crates/esop-zenoh-gateway` | Zenoh 键空间策略、安全会话准入、状态/事件/事故发布、类型化只读查询及 uprobe 标记 |
 | 配置生成与监督诊断 | `crates/esop-cli` | 只读运行时诊断命令行工具 `esop`（`status`、`domain list`、`dc`、`lifecycle`、`incident list`、`doctor`、`watch`） |
 | 运行时观测与门禁 | `crates/esop-ebpf-agent` / `crates/esop-ebpf-runtime` / `bpf/` | CO-RE BPF 内核与用户态探针加载、96 字节证据环缓冲解码、`RuntimeIncident` 周期风险关联与健康租约 |
-| 运行时观测与门禁 | `config/` / `qualification/` / `scripts/` | 7 套示例与负载产品夹具、R2 资格基线清单、长稳软件证据与确定性校验脚本 |
+| 运行时观测与门禁 | `config/` / `qualification/` / `scripts/` | 8 套示例与负载产品夹具、R2 资格基线清单、长稳软件证据与确定性校验脚本 |
 
 ## 6. Clean-Room 许可、范围与资格边界
 
@@ -100,7 +100,9 @@ flowchart TB
    - ESOP 全仓采用 MIT 许可证（`LICENSE` 与 workspace `Cargo.toml` 一致，MSRV `1.88`）。
    - 外部开源主站（如 GPLv2/LGPLv2.1 的 IgH EtherCAT Master 或 GPLv3/商业双许可的 SOEM）仅可作为公开协议行为对照参考，严禁复制、翻译或衍生其源码、头文件布局或测试向量。
 2. **当前明确不在范围内的能力**：
-   - 可选邮箱协议族（FoE、SoE、EoE、AoE、VoE）、双网口环网冗余（Cable Redundancy）、ROS 2 节点实现及 STM32/HPMicro 板级 MAC/DMA 驱动均不在当前软件主站交付范围内。
+   - [单活动双口](ethercat-redundancy.md)支持等价同向路径的主备切换。反向环网分段合并与可选邮箱协议族（FoE、SoE、EoE、AoE、VoE）尚未实现。
+   - [ROS 2 监督端](ros2.md)仅向主机节拍仿真传递经准入的单点 CSP 指令。严格 RT 和 raw 模式不运行该桥。[两类裸机端口](mcu-ports.md)提供 MAC/DMA 与独立只读探测固件。板上行为、物理 DC 和真实多厂商设备仍须独立验证。
+   - [台架工具](hil-bench.md)分开记录主机定时、虚拟总线时钟、真实总线及外部仪器数据，禁止由软件测试自动升级硬件资格。
 3. **软件验证与实物资格严格分离**：
    - 生成配置、软件仿真、PCAP 回放与托管 Linux 测试报告始终保持 `qualification.passed = false`（`hardware_qualified = false`），`LinuxRawPort` 在 `esop-master` 与 `r0_r2` 中默认强制抑制运动使能。
    - 真实多厂商伺服与 IO 互操作、物理线路 DC 同步精度、目标硬件抖动与 WCET、1800 秒以上实物 HIL 长稳以及发布评审通过前，`make r2-release-gate` 必须拒绝发布。

@@ -1,8 +1,8 @@
 use esop_ethercat_core::wire::{Command, FrameBuilder, FrameView, MAX_ETHERNET_FRAME_LEN};
 use esop_ethercat_core::{
-    BoundedSdoTransfer, EthercatPort, MailboxConfig, MailboxController, MailboxError, MailboxPhase,
-    MailboxProtocol, MailboxRetryPolicy, RegisterOperation, RxPoll, SdoAccess, SdoAccessPolicy,
-    SdoProgress,
+    BoundedSdoTransfer, ControlRequestPool, EthercatPort, MailboxConfig, MailboxController,
+    MailboxError, MailboxPhase, MailboxProtocol, MailboxRetryPolicy, RegisterOperation, RxPoll,
+    SdoAccess, SdoAccessPolicy, SdoProgress,
 };
 use esop_ethercat_sim::{Fault, VirtualBus, fixtures};
 
@@ -38,8 +38,23 @@ fn exchange(
     request: &[u8],
     drop_read: bool,
 ) -> Result<Vec<u8>, MailboxError> {
-    let mut config = MailboxConfig::new(0x1000, 64, 0x1100, 64)
-        .with_retry_policy(MailboxRetryPolicy::new(2, 10));
+    exchange_with_config(
+        bus,
+        mailbox,
+        request,
+        drop_read,
+        MailboxConfig::new(0x1000, 64, 0x1100, 64),
+    )
+}
+
+fn exchange_with_config(
+    bus: &mut VirtualBus<1>,
+    mailbox: &mut MailboxController,
+    request: &[u8],
+    drop_read: bool,
+    config: MailboxConfig,
+) -> Result<Vec<u8>, MailboxError> {
+    let mut config = config.with_retry_policy(MailboxRetryPolicy::new(2, 10));
     config.request_timeout_ns = 10_000;
     config.timeout_ns = 50_000;
     mailbox.start(
@@ -51,6 +66,7 @@ fn exchange(
         request,
     )?;
     let mut dropped = false;
+    let mut controls = ControlRequestPool::<1>::new();
     for _ in 0..1000 {
         bus.advance_by(100).unwrap();
         if mailbox.phase() == MailboxPhase::Complete {
@@ -64,24 +80,120 @@ fn exchange(
             RegisterOperation::Write => Command::Fpwr,
             _ => panic!("mailbox must use fixed addresses"),
         };
-        if drop_read
-            && !dropped
-            && a.address == 0x1100_1001
-            && a.operation == RegisterOperation::Read
+        let receiving = a.address >> 16 == u32::from(config.receive_address)
+            && a.operation == RegisterOperation::Read;
+        if receiving {
+            assert_eq!(a.datagram_len(), usize::from(config.receive_capacity));
+        } else if a.operation == RegisterOperation::Write
+            && a.address >> 16 == u32::from(config.send_address)
         {
+            assert_eq!(a.payload().len(), usize::from(config.send_capacity));
+            assert_eq!(&a.payload()[6..6 + request.len()], request);
+        }
+        if drop_read && !dropped && receiving {
             bus.inject(Fault::DropNextResponse).unwrap();
             dropped = true;
         }
-        let mut payload = [0; 128];
-        payload[..a.payload().len()].copy_from_slice(a.payload());
-        if let Some((data, wkc)) = wire(bus, command, a.address, &payload[..a.datagram_len()]) {
-            mailbox.accept(a, 1, &data[..a.read_len as usize], wkc, bus.now_ns())?;
+        let handle = mailbox.enqueue_pending(&mut controls).unwrap();
+        let mut frame = [0; MAX_ETHERNET_FRAME_LEN];
+        let len = controls
+            .build_into_buffer(handle, &mut frame, [0xff; 6], [2; 6])
+            .unwrap();
+        bus.tx_submit(&frame[..len]).unwrap();
+        if let RxPoll::Frame(len) = bus.rx_poll(&mut frame).unwrap() {
+            let view = FrameView::parse(&frame[..len]).unwrap();
+            let response = view.datagrams().next().unwrap().unwrap();
+            assert_eq!(response.header.command, command);
+            assert_eq!(response.header.index, a.datagram_index);
+            assert_eq!(response.payload.len(), a.datagram_len());
+            controls
+                .complete(
+                    handle,
+                    a.generation,
+                    response.header.address,
+                    response.payload,
+                    response.working_counter,
+                )
+                .unwrap();
         } else {
-            bus.advance_to(a.deadline_ns).unwrap();
-            mailbox.timeout(a, bus.now_ns())?;
+            bus.advance_to(a.deadline_ns + 1).unwrap();
+            assert!(controls.expire_in_flight(bus.now_ns()).contains(handle));
         }
+        mailbox.accept_completed(&mut controls, handle, bus.now_ns())?;
     }
     panic!("mailbox made no progress")
+}
+
+#[cfg(feature = "wide-mailbox")]
+#[test]
+fn physical_mailboxes_cross_the_u8_boundary_and_transfer_a_full_kib() {
+    const fn sii(size: u16) -> [u16; 64] {
+        let mut words = [0; 64];
+        words[0x1c] = 0x1800;
+        words[0x1d] = size;
+        words[0x1e] = 0x1c00;
+        words[0x1f] = size;
+        words[0x20] = 4; // CoE
+        words
+    }
+    const ROMS: [[u16; 64]; 5] = [sii(255), sii(256), sii(257), sii(1024), sii(1025)];
+    for rom in &ROMS {
+        let size = rom[0x1d];
+        let config = MailboxConfig::new(0x1800, size, 0x1c00, size);
+        let mut slave = fixtures::drive(1, 0);
+        slave.sii = rom;
+        let bus = VirtualBus::<1>::new([slave]);
+        if size > 1024 {
+            assert!(config.validate().is_err());
+            assert!(matches!(
+                bus,
+                Err(esop_ethercat_sim::SimError::InvalidConfiguration)
+            ));
+            continue;
+        }
+        let mut bus = bus.unwrap();
+        wire(&mut bus, Command::Apwr, 0x0010_0000, &[1, 0x10]).unwrap();
+        let mut mailbox = MailboxController::new();
+        let capacity = usize::from(size) - 6;
+        let new_transfer = || {
+            BoundedSdoTransfer::<1024>::with_mailbox_payload_capacity(
+                SdoAccessPolicy::new(false),
+                capacity,
+            )
+            .unwrap()
+        };
+        let bytes = core::array::from_fn::<_, 1024, _>(|n| (n as u8).wrapping_add(3));
+        let mut download = new_transfer();
+        download
+            .start_download(0x2000, 0, &bytes, SdoAccess::Single)
+            .unwrap();
+        let mut upload = new_transfer();
+        upload.start_upload(0x2000, 0, SdoAccess::Single).unwrap();
+        for (is_upload, mut transfer) in [(false, download), (true, upload)] {
+            let mut lengths = Vec::new();
+            while let Some(request) = transfer.request() {
+                let drop_first_read = is_upload && lengths.is_empty();
+                let reply =
+                    exchange_with_config(&mut bus, &mut mailbox, request, drop_first_read, config)
+                        .unwrap();
+                lengths.push(if is_upload {
+                    reply.len()
+                } else {
+                    request.len()
+                });
+                transfer.accept_response(&reply).unwrap();
+                assert!(lengths.len() <= 5);
+            }
+            assert_eq!(lengths[0], capacity);
+            if size == 1024 {
+                // First CoE message has 10 header bytes + 1008 data; the
+                // final segment carries its 3-byte header + 16 remaining bytes.
+                assert_eq!(lengths, [1018, 19]);
+            }
+            assert_eq!(transfer.data(), bytes);
+        }
+        assert_eq!(bus.slave(0).unwrap().mailbox_repeats, 1);
+    }
 }
 
 #[test]

@@ -396,3 +396,32 @@ fn sii_op_only_metadata_is_never_written_to_esc_activation_reserved_bits() {
         }
     }
 }
+
+#[test]
+fn short_broadcast_response_accepts_mac_padding_without_the_fcs() {
+    // A complete 14-byte BRD datagram ends at byte 30. The MAC may strip
+    // the FCS and preserve its padding. Padding is outside the EtherCAT WORD.
+    let mut frame = [0xa5; 65];
+    frame[..30].copy_from_slice(&[
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 0x88, 0xa4, 0x0e, 0x10, 7, 12, 3, 0,
+        0x30, 1, 2, 0, 0, 0, 8, 0, 3, 0,
+    ]);
+    for n in [30, 60, 64] {
+        let view = FrameView::parse(&frame[..n]).unwrap();
+        assert_eq!(view.datagram_count(), 1);
+        let brd = view.datagrams().next().unwrap().unwrap();
+        assert_eq!(brd.payload, &[8, 0]);
+        assert_eq!(brd.working_counter, 3);
+    }
+    for n in [29, 31, 59, 61, 63, 65] {
+        assert_eq!(
+            FrameView::parse(&frame[..n]),
+            Err(WireError::FrameLengthMismatch)
+        );
+    }
+    frame[14] = 45; // Declared end at 61: an actual 60-byte frame is truncated.
+    assert_eq!(
+        FrameView::parse(&frame[..60]),
+        Err(WireError::FrameLengthMismatch)
+    );
+}

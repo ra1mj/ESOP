@@ -186,6 +186,9 @@ pub struct MasterConfig {
     pub rx_budget_frames: usize,
     pub rx_budget_bytes: usize,
     pub rx_budget_ns: u64,
+    /// Additional empty polls allowed for a current in-flight generation.
+    /// Time, frame, and byte budgets remain independent hard limits.
+    pub rx_empty_retries: u16,
 }
 
 impl MasterConfig {
@@ -196,6 +199,7 @@ impl MasterConfig {
             rx_budget_frames: 8,
             rx_budget_bytes: 8 * MAX_ETHERNET_FRAME_LEN,
             rx_budget_ns: 50_000,
+            rx_empty_retries: 0,
         }
     }
 }
@@ -242,6 +246,7 @@ impl CycleReport {
 pub struct DmaReceiveCycle<'master, const SLOTS: usize, const MTU: usize> {
     master: &'master mut EthercatMaster<SLOTS, MTU>,
     report: CycleReport,
+    descriptor_attempts: usize,
     generation: u16,
     deadline_ns: u64,
 }
@@ -262,7 +267,8 @@ impl<'master, const SLOTS: usize, const MTU: usize> DmaReceiveCycle<'master, SLO
     /// Return whether another DMA RX descriptor may be consumed under the
     /// configured frame, byte, and time budgets.
     pub fn can_consume(&self, now_ns: u64) -> bool {
-        self.report.received_frames < self.master.config.rx_budget_frames
+        !self.report.budget_exhausted
+            && self.descriptor_attempts < self.master.config.rx_budget_frames
             && self.report.received_bytes < self.master.config.rx_budget_bytes
             && now_ns < self.deadline_ns
     }
@@ -278,6 +284,8 @@ impl<'master, const SLOTS: usize, const MTU: usize> DmaReceiveCycle<'master, SLO
             self.report.budget_exhausted = true;
             return;
         }
+        // Invalid lengths still consume descriptor work, even on a frozen clock.
+        self.descriptor_attempts += 1;
         if frame.is_empty() || frame.len() > MAX_ETHERNET_FRAME_LEN {
             self.master.record_corrupt_frame(
                 self.report.cycle,
@@ -307,6 +315,8 @@ impl<'master, const SLOTS: usize, const MTU: usize> DmaReceiveCycle<'master, SLO
     /// Close the receive cycle, emit budget/timeout diagnostics, and release
     /// completed/rejected RX index entries for the next generation.
     pub fn finish(mut self, now_ns: u64) -> CycleReport {
+        self.report.budget_exhausted |=
+            self.descriptor_attempts >= self.master.config.rx_budget_frames;
         self.master.expire_rx_entries(now_ns, &mut self.report);
         self.master
             .finish_receive_report(&mut self.report, now_ns, self.deadline_ns);
@@ -329,6 +339,7 @@ pub enum CycleError<E> {
 
 pub struct EthercatMaster<const SLOTS: usize, const MTU: usize> {
     config: MasterConfig,
+    next_poll_deadline_ns: u64,
     cycle: u64,
     frames: FramePool<SLOTS, MTU>,
     rx_index: RxIndexTable,
@@ -346,6 +357,7 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
     pub const fn new(config: MasterConfig) -> Self {
         Self {
             config,
+            next_poll_deadline_ns: u64::MAX,
             cycle: 0,
             frames: FramePool::new(),
             rx_index: RxIndexTable::new(),
@@ -364,6 +376,13 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
 
     pub const fn config(&self) -> MasterConfig {
         self.config
+    }
+
+    /// Cap the next polled RX session at an absolute port-clock deadline.
+    /// This includes time already spent on TX. It never extends the normal
+    /// receive budget or any individual datagram lease.
+    pub fn limit_next_polled_rx(&mut self, deadline_ns: u64) {
+        self.next_poll_deadline_ns = self.next_poll_deadline_ns.min(deadline_ns);
     }
 
     /// Reap late RX expectations before reusing a fixed datagram index for
@@ -643,6 +662,7 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
         DmaReceiveCycle {
             master: self,
             report,
+            descriptor_attempts: 0,
             generation,
             deadline_ns,
         }
@@ -852,7 +872,10 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
         self.cycle = self.cycle.wrapping_add(1);
         let mut report = CycleReport::new(self.cycle);
         let start_ns = port.now_ns();
-        let deadline_ns = start_ns.saturating_add(self.config.rx_budget_ns);
+        let cap_ns = core::mem::replace(&mut self.next_poll_deadline_ns, u64::MAX);
+        let deadline_ns = start_ns
+            .saturating_add(self.config.rx_budget_ns)
+            .min(cap_ns);
         self.expire_rx_entries(start_ns, &mut report);
 
         if port.link_state() == LinkState::Down {
@@ -870,11 +893,20 @@ impl<const SLOTS: usize, const MTU: usize> EthercatMaster<SLOTS, MTU> {
         }
 
         let mut poll_attempts = 0;
+        let mut idle_left = self.config.rx_empty_retries;
         while poll_attempts < self.config.rx_budget_frames
             && report.received_bytes < self.config.rx_budget_bytes
             && port.now_ns() < deadline_ns
         {
             let poll = port.rx_poll(scratch).map_err(CycleError::Port)?;
+            if poll == RxPoll::Empty
+                && idle_left > 0
+                && self.rx_index.awaiting_generation(generation)
+            {
+                idle_left -= 1;
+                core::hint::spin_loop();
+                continue;
+            }
             poll_attempts += 1;
             let length = match poll {
                 RxPoll::Empty => break,
